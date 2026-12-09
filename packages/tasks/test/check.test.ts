@@ -902,7 +902,7 @@ setTimeout(() => {}, 60_000);`,
       TREE,
       check(
         `process.stderr.write("first line\\n" + "x".repeat(5000) + "\\nthe last line\\n");
-process.exit(1);`,
+process.exitCode = 1;`,
       ),
     );
     const result = await report(
@@ -919,7 +919,7 @@ process.exit(1);`,
       TREE,
       check(
         `process.stderr.write("\\u{1F600}".repeat(2500) + "x\\n");
-process.exit(1);`,
+process.exitCode = 1;`,
       ),
     );
     const result = await report(
