@@ -48,7 +48,8 @@ unlisted name is a person, `agent` excepted. The type tells an actor who comes b
 own work from one whose every run acts under the same name, and it decides what a `pause`
 leaves behind: a person's keeps the task for them, an agent's leaves it free
 ([Transitions](/docs/spec/lifecycle#transitions)). An implementation MUST report the type in
-the [actors object](/docs/spec/cli#actors-object).
+the [actors object](/docs/spec/cli#actors-object). Only a person may be named among the
+tree's [owners](/docs/spec/configuration#owners).
 
 <Callout type="info" title="Non-normative">
   Two actors share one machine in the target mode: the maintainer's terminal
@@ -71,8 +72,9 @@ An implementation MUST maintain a registry of session liveness at `.tasks/.locks
 in every tree: the file's modification time is the session's last activity, and its content is
 empty while the session runs. Every command executed with a known session MUST touch that file in
 the tree it runs in and in every tree that tree lists under `projects:`, so that a claim held in a
-listed tree is judged by heartbeats that reach it; an implementation MUST offer a command that
-does nothing else (`heartbeat`), so a harness can call it after every tool call.
+listed tree is judged by heartbeats that reach it (`events check` alone goes on without it where
+the file cannot be written, see [Checks](/docs/spec/cli#checks)); an implementation MUST offer a
+command that does nothing else (`heartbeat`), so a harness can call it after every tool call.
 
 A session that ends MUST be able to say so. An implementation MUST offer a command
 (`session-end`) that marks the current session **ended** by writing the single line `ended` into

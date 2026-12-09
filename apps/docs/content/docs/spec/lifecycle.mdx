@@ -14,7 +14,7 @@ behaviour to any other value.
 | `BACKLOG` | Not scheduled. | open |
 | `TODO` | Scheduled, not started; a parent's children carry their own status. | open |
 | `IN_PROGRESS` | Being worked right now; a claimant is recorded. | open |
-| `PAUSED` | Started, not being worked; waiting for a dependency, a person, or free hands. | open |
+| `PAUSED` | Started, not being worked; waiting for a dependency, a person, an outside event, or free hands. | open |
 | `DONE` | Finished. | resolved |
 | `CANCELLED` | Explicitly decided not to do. | resolved |
 
@@ -34,12 +34,13 @@ and MUST NOT be persisted to any file:
 | Condition | Definition |
 | --- | --- |
 | **blocked by** | An open task with at least one unsatisfied `depends_on` reference; the references and their reasons. |
-| **ready** (for an actor) | Status `TODO` or `PAUSED`; every `depends_on` reference satisfied; `assignee` null or equal to the actor; no live open child; no ancestor claimed or assigned. |
+| **ready** (for an actor) | Status `TODO` or `PAUSED`; every `depends_on` reference satisfied; `assignee` null or equal to the actor; no wait; no live open child; no ancestor claimed, assigned or waiting. |
 | **waiting for** | `PAUSED` with an assignee: the task waits for that actor's decision or review. |
+| **pending** | An open task with a wait: it waits for the outside event its `waits` names (see [Waits](/docs/spec/lifecycle#waits)). |
 | **assigned** | An assignee on an open task that is not `PAUSED`. |
 | **started** | A `state.md` exists on the task or on a descendant (meaningful for `BACKLOG`, where the status does not carry it). |
 | **parked** | `BACKLOG` and started: begun, then set aside. |
-| **held** | An open task with an ancestor that is claimed or assigned: that ancestor's work or decision comes first (see [Hold](/docs/spec/containment#hold)). |
+| **held** | An open task with an ancestor that is claimed, assigned or waiting: that ancestor's work, its decision or what it waits for comes first (see [Hold](/docs/spec/containment#hold)). |
 | **progress** | For a parent: live children resolved and open, and whether any descendant is `IN_PROGRESS` (**active**). |
 | **closable** | An open task with children or `finishes_after` references whose finish gate is satisfied: it can be closed either way without touching anything else. |
 | **claim liveness** | For `IN_PROGRESS`: live, orphaned, or unknown, see [Sessions and liveness](/docs/spec/sessions). |
@@ -71,8 +72,9 @@ An overview says exactly one word about a task, its **situation**, chosen as the
 whose condition holds; every other condition that holds is shown after it as a secondary label
 (`started` for the task's own `state.md`, `blocked by X` — with the reason when the reference can
 never be satisfied, as in `blocked by A (cancelled)` — `active` for a parent with an `IN_PROGRESS`
-descendant, liveness, the assignee, and `held by X` or
-`closable` when they are not the situation itself). Implementations MUST compute the
+descendant, `N waiting`, `N blocked` and `N pending` for a parent with open descendants in those situations, so
+that an overview limited in depth does not hide a leaf that waits on a person, on a dependency or on an outside event,
+liveness, the wait where another situation comes first, the assignee, and `held by X` or `closable` when they are not the situation itself). Implementations MUST compute the
 situation by this table, so that two of them agree on what a tree looks like.
 
 | Situation | Condition | Statuses in which it is shown |
@@ -81,7 +83,8 @@ situation by this table, so that two of them agree on what a tree looks like.
 | `working by X` | a claimant X is recorded; shown with its liveness | `IN_PROGRESS` |
 | `parked` | `BACKLOG` with started work at the task or beneath it | `BACKLOG` |
 | `backlog` | `BACKLOG` without started work | `BACKLOG` |
-| `held by X` | an ancestor X is claimed or assigned ([Hold](/docs/spec/containment#hold)) | `TODO`, `PAUSED` |
+| `held by X` | an ancestor X is claimed, assigned or waiting ([Hold](/docs/spec/containment#hold)) | `TODO`, `PAUSED` |
+| `pending E`, `pending E (X)` | a wait for the event E, with the actor X the wait names when it names one ([Waits](/docs/spec/lifecycle#waits)) | `TODO`, `PAUSED` (a waiting `BACKLOG` task shows `backlog` or `parked`, with the wait as a label) |
 | `waiting for X` | `PAUSED` with an assignee | `PAUSED` |
 | `assigned X` | an assignee, not `PAUSED` | `TODO` (an assigned `BACKLOG` task shows `backlog` or `parked`, an assigned `IN_PROGRESS` one `working`) |
 | `blocked by X` | an unsatisfied `depends_on` reference | `TODO`, `PAUSED` |
@@ -91,10 +94,17 @@ situation by this table, so that two of them agree on what a tree looks like.
 
 `N/M` is the parent's progress: live children resolved out of live children. Overview commands
 (`ready`, `mine`, `list`, `tree`) MUST show the situation, the effective
-[priority](/docs/spec/lifecycle#priority) when it is not `normal`, and the secondary labels, and
+[priority](/docs/spec/lifecycle#priority) when it is not `normal`, and the secondary labels, SHOULD
+show the time since `updated` as a compact age (`3h`, `2d`, `5w`, `4mo`, `1y`), and
 SHOULD NOT show the stored status, which `show`, `resume`, the JSON `status` field and the file
 itself carry. `list` MUST accept a filter by situation (`--parked`, `--blocked`, `--waiting`, …)
 and by the `active` label (`--active`).
+
+Output for a person on a terminal MAY be fitted to its window. A situation or a label that lists
+tasks MAY name fewer of them and count the rest, but MUST keep every reason that waiting cannot
+help, by name or by count (`blocked by A (cancelled) and 2 more`, `blocked by 3 tasks, 1
+cancelled`); a line MAY be cut where the window ends. Output that is piped or redirected and
+`--json` MUST carry every condition in full, and `show` MUST name every condition of a task.
 
 <Callout type="info" title="Non-normative">
   The status is what a task says about itself; the situation is what the tree
@@ -111,8 +121,11 @@ and by the `active` label (`--active`).
 `normal`. A task's **effective priority** is the highest level among its own and its ancestors':
 an urgent epic makes its parts urgent without a write to each of them. Effective priority is the
 first key of the ready order (see [Derived conditions](/docs/spec/lifecycle#derived-conditions)); among equals,
-finishing beats starting. Overviews show a level other than `normal` in a column of its own,
-marked `(inherited)` when it is an ancestor's.
+finishing beats starting. Overviews show the effective level, when it is not `normal`, in a
+column of its own, whichever task it comes from; `show` and `resume` give the task's own level
+beside it. `list` and `ready` SHOULD accept `--priority <level>`,
+which keeps the tasks whose effective priority is at least that level; on `list` it narrows what the
+situation filters select instead of joining them.
 
 <Callout type="info" title="Non-normative">
   Nobody sets a priority by default, so the queue runs on the started-first rule
@@ -127,23 +140,27 @@ marked `(inherited)` when it is an ancestor's.
 | --- | --- | --- | --- | --- |
 | `schedule` | `BACKLOG` | `PAUSED` when `state.md` exists, else `TODO` | authorization; no ancestor in `BACKLOG` | cascades to `BACKLOG` descendants ([Containment](/docs/spec/containment)) |
 | `defer` | `TODO`, `PAUSED` | `BACKLOG` | authorization; cascade liveness rule | `state.md` is kept; cascades to open descendants ([Containment](/docs/spec/containment)) |
-| `claim` | `BACKLOG`, `TODO`, `PAUSED` | `IN_PROGRESS` | authorization; start gate satisfied; the task's parent is open; no ancestor in `BACKLOG`; no ancestor claimed or assigned | sets `claimed_by`, `claimed_at`, `claimed_session` |
-| `pause` | `IN_PROGRESS` | `PAUSED` | claimant; `state.md` exists; message | clears the claim; when the task has no assignee and the caller is a person ([Actors](/docs/spec/sessions#actors)), sets `assignee` to the caller — the task waits for them; an agent's pause leaves it free |
+| `claim` | `BACKLOG`, `TODO`, `PAUSED` | `IN_PROGRESS` | authorization; start gate satisfied; the task's parent is open; no ancestor in `BACKLOG`; no ancestor claimed, assigned or waiting; a message when the task waits | sets `claimed_by`, `claimed_at`, `claimed_session`; ends a wait |
+| `pause` | `IN_PROGRESS` | `PAUSED` | claimant; `state.md` exists; message; given an event (`--until`), as `wait` | clears the claim; when the task has no assignee and the caller is a person ([Actors](/docs/spec/sessions#actors)), sets `assignee` to the caller — the task waits for them; an agent's pause leaves it free; given an event, sets `waits` as `wait` does |
 | `release` | `IN_PROGRESS` | `TODO` | claimant; no `state.md` exists | clears the claim |
-| `done` | any open | `DONE` | authorization; start gate satisfied; finish gate satisfied; message | clears the claim |
-| `cancel` | any open | `CANCELLED` | authorization; cascade liveness rule; message | clears the claim; cascades to open descendants ([Containment](/docs/spec/containment)) |
+| `done` | any open | `DONE` | authorization; start gate satisfied; finish gate satisfied; message | clears the claim; ends a wait |
+| `cancel` | any open | `CANCELLED` | authorization; cascade liveness rule; message | clears the claim; ends a wait, the task's and that of every descendant it cancels; cascades to open descendants ([Containment](/docs/spec/containment)) |
 | `reopen` | `DONE`, `CANCELLED` | `BACKLOG` under a `BACKLOG` ancestor; else `PAUSED` when `state.md` exists, else `TODO` | authorization; the parent is open; message | |
 | `handoff <actor>` | `IN_PROGRESS` | `PAUSED` | a listed actor when the tree lists actors; as `pause` | `pause`, then `assign` |
 | `assign <actor>` / `unassign` | any open | unchanged | `assign` names a listed actor when the tree lists actors ([Actors](/docs/spec/sessions#actors)); authorization | sets or clears `assignee` |
 | `priority <level>` | any open | unchanged | authorization | sets `priority` |
+| `wait <event>` | `BACKLOG`, `TODO`, `PAUSED` | unchanged | no `claimed_by`; a tree that declares `events`; an event it lists; an actor (`--by`) it lists, when it lists actors; authorization; a message when it replaces a wait | sets `waits`: the event, the actor `--by` names, the time ([Waits](/docs/spec/lifecycle#waits)) |
+| `unwait` | `BACKLOG`, `TODO`, `PAUSED` | unchanged | a wait to end; authorization; message | clears `waits` |
 
 A status transition from a status to itself is never legal, with one exception: `claim` on an
 `IN_PROGRESS` task is the takeover of an orphaned claim ([Liveness of a claim](/docs/spec/sessions#liveness-of-a-claim)),
-logged as `claim: IN_PROGRESS → IN_PROGRESS`. `assign`, `unassign` and `priority`
-change one field each; they are not status transitions but follow the same authorization and
-logging rules. No other transitions exist.
+logged as `claim: IN_PROGRESS → IN_PROGRESS`. `assign`, `unassign`, `priority`, `wait` and
+`unwait` change one field each; they are not status transitions but follow the same
+authorization and logging rules. No other transitions exist.
 
-- **Messages.** `done`, `pause`, `handoff`, `cancel` and `reopen` REQUIRE a message; every other transition
+- **Messages.** `done`, `pause`, `handoff`, `cancel`, `reopen` and `unwait` REQUIRE a message, and
+  so do a `claim` that ends a wait and a `wait` that replaces one
+  ([Waits](/docs/spec/lifecycle#waits)); every other transition
   MAY carry one. Every transition MUST append an entry to the task's log (see
   [`log.md`](/docs/spec/workspace#logmd)).
 - **Creation.** A new task starts in `TODO`; an implementation MAY create it in `BACKLOG` on
@@ -162,17 +179,70 @@ logging rules. No other transitions exist.
 - **`pause` without a `state.md`** MUST be refused with a conflict that names the missing file;
   this is the mechanism that guarantees a resume point.
 - **`claim --next`** takes, under the tree lock, the first task of the caller's ready set — in
-  ready order, within `--scope` when given and otherwise within the configured `scope` — and
-  claims it in the same operation, so that
+  ready order, within `--scope` when given and otherwise within the configured `scope` as the
+  configuration is under that lock — and claims it in the same operation, so that
   several agents reading one list do not race for its head. It fails as *not found* when the set
   is empty.
 
 <Callout type="info" title="Non-normative">
   A single `PAUSED` covers every kind of waiting because *what* is waited for is
-  already recorded elsewhere: a task in `depends_on`, a person in `assignee`, or nothing (free
-  hands). The maintainer's inbox is therefore not a status but a query: tasks assigned to her,
+  already recorded elsewhere: a task in `depends_on`, a person in `assignee`, an outside event
+  in `waits`, or nothing (free hands). The maintainer's inbox is therefore not a status but a query: tasks assigned to her,
   whatever their status. Returning half-done work to `TODO` would be a lie, hence `PAUSED` is
   stored, and `BACKLOG` keeps `state.md` so `schedule` can restore `PAUSED`.
+</Callout>
+
+## Waits
+
+A tree whose configuration declares `events` ([Events](/docs/spec/configuration#events)) lets a
+task wait for one of them. The field `waits` ([Fields](/docs/spec/task-file#fields)) names the
+event, MAY name the actor expected to make it happen, and records when the wait was set. In a
+tree that does not declare the key no task waits, and nothing in this section applies.
+
+- A waiting task is not ready, and `claim --next` never takes it; its situation is `pending`.
+- A waiting task holds its subtree, as a claimed or an assigned one does
+  ([Hold](/docs/spec/containment#hold)): what it waits for comes first.
+- A wait changes nothing about [authorization](/docs/spec/lifecycle#authorization): whoever
+  could write to the task still can, and the actor a wait names gains no right and loses none.
+- A wait lasts until an actor ends it, whatever the configuration says later: a task whose wait
+  names an event the tree no longer declares still waits, and validation reports it.
+- A wait exists only on an open task that nobody claims; a resolved task carries none.
+
+A wait is set by `wait`, on an open task that nobody claims — one whose `claimed_by` is `null`,
+whatever its status, so that a claimant a hand edit left behind refuses it as a claim does —
+and by `pause` given an event
+(`pause --until`), which is `pause` and `wait` in one log entry, as `handoff` is `pause` and
+`assign`. `wait` needs no `state.md`: a task that was never started can wait. Each MUST be
+refused as a usage error in a tree that does not declare `events`, for an event the tree does
+not list, and for an actor the roster does not list when the tree has one; the refusal names
+the listed values and the file, and no force lifts it.
+
+A wait ends when an actor ends it, on evidence:
+
+- `unwait` ends it and leaves the status. It REQUIRES a message: the evidence that the event
+  happened, or why the wait no longer applies.
+- `claim` on a waiting task ends it, and there REQUIRES a message: the reason work resumes.
+- `done` and `cancel` end it; `cancel` ends the wait of every descendant it cancels too.
+- `wait` for another event, or naming another actor, replaces it, which ends it: there it
+  REQUIRES a message, why the wait in place is over. The same event and actor again leaves the
+  wait as it was set and only writes the log entry.
+
+A command that ends a wait MUST record in its log entry the wait it ended: the event, the
+actor it named, and since when. A missing required message is a usage error, and `--force`
+does not lift it. `handoff`, `assign`, `unassign`, `priority`, `schedule`, `defer`, a
+relocation and the dependency edits leave a wait as it is. An implementation MUST NOT end a
+wait, or close a waiting task, by itself: whether an awaited event has happened is asked with
+`events check` ([Checks](/docs/spec/cli#checks)), which reports and changes nothing.
+
+<Callout type="info" title="Non-normative">
+  `assignee` says who must act next and, by the same field, who may write to the task — beside
+  the assignees above it and the tree's owners ([Authorization](/docs/spec/lifecycle#authorization)).
+  That fits a person who works through the tooling. It does not fit a step taken outside it — a
+  commit, a merge, a deploy, an answer given in chat, a third party's reply. There the task has
+  to leave the ready set and show what it waits for while its writer stays its writer: the
+  agent that prepared a change still answers the review, and closes the task once it sees the
+  change has landed. When an outside event counts as happened, and what follows, is a rule of
+  each project: this convention records the wait and never ends it by itself.
 </Callout>
 
 ## Authorization
@@ -184,11 +254,12 @@ logging rules. No other transitions exist.
   protects nothing: the task MAY be transitioned by any actor the remaining rules authorize, and
   the log entry MUST record the superseded session and when it was last seen, as a takeover does.
   Liveness protects live work; authority governs the rest.
-- An assigned task that is not claimed MUST be transitioned only by its assignee or by the
-  assignee of one of its ancestors: authority flows down the tree.
+- An assigned task that is not claimed MUST be transitioned only by its assignee, by the
+  assignee of one of its ancestors — authority flows down the tree — or by an owner of the
+  tree, when its configuration names any ([Owners](/docs/spec/configuration#owners)).
 - Any other task MAY be transitioned by anyone.
-- The same rules authorize every other write to a task — `state`, a dependency edit, `move`,
-  `delete` — not only its transitions.
+- The same rules authorize every other write to a task — `state`, `edit`, a dependency edit,
+  `move`, `delete` — not only its transitions.
 - `claim` by an actor the rules above do not authorize MUST be refused like a claim on a claimed
   task.
 - A cascade ([Containment](/docs/spec/containment)) is authorized on the task the command names; the
@@ -210,7 +281,7 @@ the one forced write that goes unrecorded. It overrides exactly:
 - the start gate on `claim` and `done`;
 - the refusal of a `claim` on a live or unknown claim ([Claims across sessions](/docs/spec/sessions#claims-across-sessions)),
   and the refusal of a cascade over one ([Containment](/docs/spec/containment));
-- the hold of a subtree under a claimed or assigned ancestor ([Hold](/docs/spec/containment#hold));
+- the hold of a subtree under a claimed, assigned or waiting ancestor ([Hold](/docs/spec/containment#hold));
 - the refusal to archive a task that open tasks reference ([Cancellation and deletion interaction](/docs/spec/dependencies#cancellation-and-deletion-interaction)).
 
 Nothing overrides the finish gate, the `state.md` preconditions of `pause`, `handoff` and

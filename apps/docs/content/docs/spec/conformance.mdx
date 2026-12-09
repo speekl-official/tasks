@@ -11,7 +11,8 @@ orthogonal: it describes an actor's behaviour and presumes a Manager to act thro
 
 A Reader MUST: discover the tree nearest-wins; enumerate tasks as directories containing
 `task.md` at any depth under matching segments, ignoring dot-directories; derive parenthood from
-the nearest task ancestor; parse frontmatter without date coercion and tolerate unknown keys;
+the nearest task ancestor; parse frontmatter without date coercion and tolerate unknown keys; read `waits` as a field in a
+tree that declares `events` and as a key of the project's own in any other;
 resolve gates per [Dependencies and gates](/docs/spec/dependencies), treating every unsatisfied
 or unresolvable state as blocking; compute derived conditions from current state only; report a
 malformed manifest rather than skip it, completing the query with that task blocking what
@@ -30,15 +31,22 @@ their order and logging; refuse creation under a resolved parent; refuse an acto
 someone else that the roster lacks ([Actors](/docs/spec/sessions#actors)); refuse the
 dependency edits listed under [Cycles](/docs/spec/dependencies#cycles); relocate with reference rewriting in this tree and in the trees it lists; append a log
 entry for every transition in the defined heading shape; write only under the tree lock; write
-into another tree only when it is listed in `projects:`. A Writer MUST NOT rewrite the body,
-`design.md` or `plan.md`; write `state.md` other than through the explicit `state` command;
+into another tree only when it is listed in `projects:`. A Writer MUST NOT rewrite the body
+other than as [Body](/docs/spec/task-file#body) allows, or rewrite `design.md` or `plan.md`;
+write `state.md` other than through the explicit `state` command;
 persist derived conditions; or repair drift as a side effect.
 
 ## Manager
 
 A Manager MUST additionally: implement claiming with authorization, including ancestors'
-assignees, the start gate, session recording, the liveness rules and the cascade liveness rule;
-implement `handoff`, `session-check`, `heartbeat` and `session-end`; detect at
+assignees and the tree's owners, the start gate, session recording, the liveness rules and the
+cascade liveness rule;
+implement `handoff`, `session-check`, `heartbeat` and `session-end`; in a tree that declares
+`events`, set and end [waits](/docs/spec/lifecycle#waits) with their refusals, their required
+messages and the record of the wait a command ended, and never end one by itself; execute
+nothing a tree names except, where it runs them, the [checks](/docs/spec/cli#checks) of its
+events, which is OPTIONAL, and those only on `events check`, which changes nothing in the tree,
+and on the command a harness's hook runs for that report when a session starts; detect at
 least the [validation](/docs/spec/task-file#validation) findings at the given severities and confine repair to
 `index.md`; archive subtrees with path reservation, merge and dependent checks, and purge them;
 migrate v1 trees. A Manager that exposes a command line MUST satisfy the
@@ -48,10 +56,15 @@ migrate v1 trees. A Manager that exposes a command line MUST satisfy the
 
 An Agent MUST follow the [agent protocol](/docs/spec/agent-protocol): a session token on every command;
 entry through `mine` and `resume` with the reading order; claim before work; the freshness rule,
-with `state.md` written through `state` where offered; `--as` only on instruction; exit through
+with `state.md` written through `state` where offered; `--as` only on instruction or under a
+person's standing delegation, every such write reported and logged; a wait rather
+than a hand-off for a step taken outside the tree, where the tree declares an event that fits,
+and a wait ended only on evidence; exit through
 `pause`, `handoff` or `done` with a message, the commits made named in the log and the listed
-documentation up to date before `done`; no frontmatter edits and no manual moves; project state
-only in the tree.
+documentation up to date before `done`; no edit of a defined frontmatter field except through the
+CLI, a project's own key only on the project's instructions, through `set` and `unset` where
+offered and by hand only where they cannot express the value, and no manual moves;
+project state only in the tree.
 
 ## Self-checking
 
@@ -67,6 +80,13 @@ only on an orphaned claim and the superseded session's next transition conflicts
 from `TODO`; that `session-end` makes a fresh claim orphaned and a takeover of it succeeds at
 once; that a parent with an open child and a child of a `BACKLOG` epic are both absent from
 `ready`; that a child of a claimed or assigned ancestor is absent from `ready` and its `claim` is refused;
+that a waiting task is absent from `ready`, is not taken by `claim --next`, holds its subtree,
+is claimed only with a message and stays writable by whoever could write to it; that the
+commands of a wait are refused in a tree that does not declare `events`, and that a `waits`
+key there survives a round trip as a key of the project's own; that `events check`, where it runs a
+project's commands, changes no file of the tree; that a failed check concludes nothing about
+its tasks and leaves the exit code at `0`; that no command runs a check but `events check` and
+the one a session-start hook runs;
 that `claim --next` under contention hands every agent a different task; that a `state` write by a
 superseded session is refused; that a heartbeat written in a
 listing tree keeps a claim in a listed tree live; that `cancel` lists the dependents it stranded;

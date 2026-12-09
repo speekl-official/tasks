@@ -1,8 +1,8 @@
 import { Command } from "commander";
 
-import type { CommandContext } from "../context.js";
 import { openContext } from "../context.js";
 import type {
+  ArchiveThreshold,
   ResolvedArchiveJson,
   SkippedResolvedJson,
 } from "../core/archive.js";
@@ -16,12 +16,21 @@ import {
   purgeArchive,
   restoreTask,
 } from "../core/archive.js";
+import type { Config } from "../core/config.js";
 import { daysBefore, parseSince } from "../core/time.js";
 import { TaskError } from "../errors.js";
-import { emitJson, renderTransitionResult, ui, writeOut } from "../output.js";
+import {
+  emitJson,
+  emitTaskJson,
+  renderTransitionResult,
+  ui,
+  writeOut,
+} from "../output.js";
+import { FIELDS_FLAG, FIELDS_HELP } from "./options.js";
 
-interface ForceOptions {
+interface DeleteCommandOptions {
   force?: boolean;
+  keepChildren?: boolean;
   json?: boolean;
 }
 
@@ -128,11 +137,19 @@ async function archiveBatch(
     );
   }
   const context = await openContext(command);
-  const before =
+  const now = new Date();
+  const threshold: ArchiveThreshold = (config) =>
     options.allResolved === true
       ? null
-      : thresholdOf(context, options.resolvedBefore ?? true);
-  const result = await archiveResolved(context, before);
+      : thresholdBy(config, options.resolvedBefore ?? true, now);
+  // Refused here, before any root is chosen, when nothing says a threshold.
+  if (threshold(context.tree.config) === undefined) {
+    throw TaskError.usage(
+      "--resolved-before needs a value (30d, 2w, a date or a timestamp), or archive_resolved_after_days set in config.yml.",
+      { key: "archive_resolved_after_days" },
+    );
+  }
+  const result = await archiveResolved(context, threshold);
   if (context.json) {
     emitJson(result);
     return;
@@ -140,18 +157,20 @@ async function archiveBatch(
   writeOut(renderResolvedArchive(result));
 }
 
-/** `--resolved-before`'s threshold: its value, else the configured days. */
-function thresholdOf(context: CommandContext, when: string | true): string {
-  const now = new Date();
+/**
+ * `--resolved-before`'s threshold by `config`: its value, else the
+ * configured days before `now`; `undefined` when neither says one. The
+ * configuration is the one in force where it is asked: the batch asks again
+ * inside each root's lock.
+ */
+function thresholdBy(
+  config: Config,
+  when: string | true,
+  now: Date,
+): string | undefined {
   if (when !== true) return parseSince(when, now, "--resolved-before");
-  const days = context.tree.config.archiveResolvedAfterDays;
-  if (days === null) {
-    throw TaskError.usage(
-      "--resolved-before needs a value (30d, 2w, a date or a timestamp), or archive_resolved_after_days set in config.yml.",
-      { key: "archive_resolved_after_days" },
-    );
-  }
-  return daysBefore(days, now);
+  const days = config.archiveResolvedAfterDays;
+  return days === null ? undefined : daysBefore(days, now);
 }
 
 function renderResolvedArchive(result: ResolvedArchiveJson): string {
@@ -207,6 +226,7 @@ export function restoreCommand(): Command {
       "the task's full path under .archive/ (no suffixes); alias:path for a listed project",
     )
     .option("--json", "emit machine-readable JSON")
+    .option(FIELDS_FLAG, FIELDS_HELP)
     .exitOverride()
     .action(async (arg: string, _options: JsonOptions, command: Command) => {
       const context = await openContext(command);
@@ -219,7 +239,7 @@ export function restoreCommand(): Command {
       const json = await derivedTaskJson(context, load, result.id);
 
       if (context.json) {
-        emitJson(json);
+        emitTaskJson(context, json);
         return;
       }
       const lines = [
@@ -288,26 +308,41 @@ export function deleteCommand(): Command {
     .summary("remove a never-worked task without archiving it")
     .description(
       "remove a never-worked task without archiving it: only its creation in\n" +
-        "the log, no state.md, nothing beneath it, no live task referencing it",
+        "the log, no state.md, nothing beneath it, no live task referencing it;\n" +
+        "--keep-children removes such a task alone and leaves the tasks beneath\n" +
+        "it in place, which takes back a task created over a group by mistake",
     )
     .argument("<task>", "the task to delete")
+    .option(
+      "--keep-children",
+      "remove the task alone: its task.md, log.md, design.md and plan.md go, the directory stays as a group with the tasks in it untouched",
+    )
     .option(
       "--force",
       "override authorization only (a claim, an assignee); the conditions stand",
     )
     .option("--json", "emit machine-readable JSON")
     .exitOverride()
-    .action(async (arg: string, options: ForceOptions, command: Command) => {
-      const context = await openContext(command);
-      const { load, path: rest } = await addressTree(context, arg);
-      const result = await deleteTask(context, load, rest, {
-        force: options.force,
-      });
+    .action(
+      async (arg: string, options: DeleteCommandOptions, command: Command) => {
+        const context = await openContext(command);
+        const { load, path: rest } = await addressTree(context, arg);
+        const result = await deleteTask(context, load, rest, {
+          force: options.force,
+          keepChildren: options.keepChildren,
+        });
 
-      if (context.json) {
-        emitJson(result);
-        return;
-      }
-      writeOut(ui.success(`delete ${result.id}`));
-    });
+        if (context.json) {
+          emitJson(result);
+          return;
+        }
+        const lines = [ui.success(`delete ${result.id}`)];
+        if (result.kept !== undefined && result.kept.length > 0) {
+          lines.push(
+            `  ${ui.dim(`${result.id} is a group again; left in place: ${result.kept.join(", ")}`)}`,
+          );
+        }
+        writeOut(lines.join("\n"));
+      },
+    );
 }

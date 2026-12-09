@@ -5,6 +5,7 @@ import { stripVTControlCharacters } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { VERSION, buildCli } from "../src/cli.js";
+import { HELP_GROUPS } from "../src/help.js";
 import type { HeartbeatJson } from "../src/commands/heartbeat.js";
 import type { InitJson } from "../src/commands/init.js";
 import { LIST_FILTERS } from "../src/commands/list.js";
@@ -27,8 +28,9 @@ import type {
 import { SITUATIONS } from "../src/core/types.js";
 import { ExitCode } from "../src/errors.js";
 import type { TreeSpec } from "./fixtures.js";
+import { writeTree } from "./fixtures.js";
 import type { CliResult, Sandbox } from "./helpers.js";
-import { makeSandbox, treeSandbox } from "./helpers.js";
+import { asTerminal, makeSandbox, treeSandbox } from "./helpers.js";
 
 let sandbox: Sandbox;
 
@@ -321,6 +323,437 @@ describe("the program", () => {
     const conflict = await sandbox.run("init", "--no-skill", "--json");
     expect(conflict.code).toBe(ExitCode.Conflict);
     expect(envelope(conflict).error.code).toBe("CONFLICT");
+  });
+});
+
+describe("the top-level help", () => {
+  it("places every registered command in exactly one group", () => {
+    const registered = buildCli()
+      .commands.map((command) => command.name())
+      .sort();
+    const grouped = HELP_GROUPS.flatMap((group) =>
+      group.commands.map(([name]) => name),
+    );
+    // A subcommand may have a line of its own, named with its command
+    // (`events check`): it is one of that command's, and beside its line.
+    const subcommands = grouped.filter((name) => name.includes(" "));
+    expect(subcommands).toEqual(["events check"]);
+    for (const name of subcommands) {
+      const [top, sub] = name.split(" ");
+      const parent = buildCli().commands.find(
+        (command) => command.name() === top,
+      );
+      expect(parent?.commands.map((command) => command.name())).toContain(sub);
+      expect(grouped.indexOf(name)).toBe(grouped.indexOf(top!) + 1);
+    }
+    expect(grouped.filter((name) => !name.includes(" ")).sort()).toEqual(
+      registered,
+    );
+    expect(new Set(grouped).size).toBe(grouped.length);
+  });
+
+  it("lists every command exactly once, under its group, one line each", async () => {
+    sandbox = await makeSandbox();
+    const result = await sandbox.run("--help");
+    expect(result.code).toBe(ExitCode.Success);
+    expect(result.stderr).toBe("");
+    const lines = result.stdout.split("\n");
+    const subcommandLines = HELP_GROUPS.flatMap((group) =>
+      group.commands.map(([name]) => name).filter((name) => name.includes(" ")),
+    );
+    for (const command of buildCli().commands) {
+      const name = command.name();
+      const rows = lines.filter((line) =>
+        new RegExp(`^ {2}${name}(?: |$)`).test(line),
+      );
+      // Its own line, and one for each subcommand the groups give a line.
+      const own = subcommandLines.filter((entry) =>
+        entry.startsWith(`${name} `),
+      );
+      expect(rows, name).toHaveLength(1 + own.length);
+    }
+    // No command fell outside the groups, and nothing wraps at 80 columns.
+    expect(result.stdout).not.toContain("Other:");
+    expect(lines.map((line) => line.replace(/:$/, ""))).toEqual(
+      expect.arrayContaining(HELP_GROUPS.map((group) => group.title)),
+    );
+    for (const line of lines) expect(line.length).toBeLessThanOrEqual(80);
+    // The order is the groups', not the order of registration.
+    const at = (name: string) =>
+      lines.findIndex((line) => line.startsWith(`  ${name}`));
+    expect(at("tree")).toBeLessThan(at("new"));
+    expect(at("new")).toBeLessThan(at("claim"));
+    expect(at("claim")).toBeLessThan(at("archive"));
+    expect(at("archive")).toBeLessThan(at("init"));
+    expect(at("init")).toBeLessThan(at("heartbeat"));
+  });
+
+  it("keeps a command's own help as it was: the full description and its options", async () => {
+    sandbox = await makeSandbox();
+    const result = await sandbox.run("defer", "--help");
+    expect(result.stdout).toContain("Usage: tasks defer [options] <task>");
+    expect(result.stdout).toContain(
+      "defer a TODO or PAUSED task to BACKLOG with every open descendant",
+    );
+    expect(result.stdout).toContain("--dry-run");
+  });
+
+  it("says in the help what the hooks need, and when claim needs a message", async () => {
+    sandbox = await makeSandbox();
+    // Help wraps at the terminal's width; the words are what counts.
+    const help = async (...argv: string[]) =>
+      (await sandbox.run(...argv, "--help")).stdout.replace(/\s+/g, " ");
+    const hooks = await help("hooks", "install");
+    expect(hooks).not.toContain("jq");
+    expect(hooks).toContain("the hooks need tasks on PATH and nothing else");
+    expect(hooks).toContain("upgrade tasks on every machine first");
+    expect(await help("claim")).toContain(
+      "required when the task waits for an outside event",
+    );
+  });
+});
+
+describe("tasks alone", () => {
+  /** What a command counts for the caller, from its JSON. */
+  async function count(
+    options: Parameters<Sandbox["runWith"]>[0],
+    ...argv: string[]
+  ): Promise<number> {
+    return collection(await sandbox.runWith(options, ...argv, "--json")).count;
+  }
+
+  it("prints a short screen on stdout, each number the count of its command", async () => {
+    sandbox = await treeSandbox({
+      tasks: {
+        "ops/mine": { assignee: "tester" },
+        "ops/paused": { status: "PAUSED", state: true, assignee: "tester" },
+        "ops/free": {},
+        "ops/also-free": {},
+        "ops/agents": { assignee: "agent" },
+        "ops/working": { status: "IN_PROGRESS", claimed_by: "agent" },
+        "ops/later": { status: "BACKLOG" },
+        "ops/parked": { status: "BACKLOG", state: true },
+        "ops/done": { status: "DONE" },
+      },
+    });
+    await sandbox.project("api", "../api", {
+      tasks: {
+        "x/hers": { assignee: "tester" },
+        "x/later": { status: "BACKLOG" },
+      },
+    });
+    const result = await sandbox.run();
+    expect(result.code).toBe(ExitCode.Success);
+    expect(result.stderr).toBe("");
+    const numbers = {
+      mine: await count({}, "mine"),
+      working: await count({}, "list", "--working"),
+      ready: await count({}, "ready"),
+      backlog: await count({}, "list", "--backlog"),
+    };
+    // The inbox is ready too: the numbers overlap and need not add up.
+    expect(numbers).toEqual({ mine: 3, working: 1, ready: 5, backlog: 2 });
+    expect(plain(result.stdout)).toBe(
+      [
+        ".tasks · repo · you are tester",
+        `on you ${numbers.mine} · in work ${numbers.working} · ready to take ${numbers.ready} · backlog ${numbers.backlog}`,
+        "",
+        "tasks mine   what is on you          tasks tree    the whole tree",
+        "tasks ready  what is free to take    tasks --help  every command",
+        "",
+      ].join("\n"),
+    );
+  });
+
+  it("counts within the configured scope what ready and list count there, and mine everywhere", async () => {
+    sandbox = await treeSandbox({
+      scope: "ops",
+      tasks: {
+        "ops/a": {},
+        "ops/b": { status: "BACKLOG" },
+        "web/c": { assignee: "tester" },
+        "web/d": { status: "BACKLOG" },
+        "web/e": { status: "IN_PROGRESS" },
+      },
+    });
+    const result = await sandbox.run();
+    expect(plain(result.stdout).split("\n").slice(0, 2)).toEqual([
+      ".tasks · repo · you are tester · scope ops",
+      "on you 2 · in work 0 · ready to take 1 · backlog 1",
+    ]);
+    expect({
+      mine: await count({}, "mine"),
+      working: await count({}, "list", "--working"),
+      ready: await count({}, "ready"),
+      backlog: await count({}, "list", "--backlog"),
+    }).toEqual({ mine: 2, working: 0, ready: 1, backlog: 1 });
+  });
+
+  it("says under its counts which manifests it could not read, as mine does", async () => {
+    sandbox = await treeSandbox({
+      scope: "ops",
+      tasks: { "ops/a": {}, "web/b": {} },
+    });
+    await sandbox.project("api", "../api", { tasks: { "x/c": {} } });
+    // An unreadable manifest inside the scope, outside it, and in a project.
+    const files = [
+      ".tasks/ops/a/task.md",
+      ".tasks/web/b/task.md",
+      "../api/.tasks/x/c/task.md",
+    ];
+    const readable = await Promise.all(files.map((file) => sandbox.read(file)));
+    const broken = "---\nassignee: [tester\n---\n";
+    await sandbox.write(".tasks/ops/a/task.md", broken);
+    await sandbox.write(".tasks/web/b/task.md", broken);
+    await sandbox.write("../api/.tasks/x/c/task.md", broken);
+
+    const result = await sandbox.run();
+    expect(result.code).toBe(ExitCode.Success);
+    expect(result.stderr).toBe("");
+    const lines = plain(result.stdout).split("\n");
+    expect(lines[1]).toBe("on you 0 · in work 0 · ready to take 0 · backlog 0");
+    const warnings = (text: string) =>
+      plain(text)
+        .split("\n")
+        .filter((line) => line.startsWith("! malformed "));
+    // Right under the counts, the very lines `mine` prints for the tree.
+    expect(lines.slice(2, 5)).toEqual(warnings(result.stdout));
+    expect(warnings(result.stdout)).toHaveLength(3);
+    expect(warnings(result.stdout)).toEqual(
+      warnings((await sandbox.run("mine")).stdout),
+    );
+
+    // A tree that reads whole says nothing of the kind.
+    for (const [at, file] of files.entries()) {
+      await sandbox.write(file, readable[at]!);
+    }
+    expect(warnings((await sandbox.run()).stdout)).toEqual([]);
+  });
+
+  it("takes -C, --as and --session like a command, and is the caller's own screen", async () => {
+    sandbox = await treeSandbox({
+      tasks: { a: { assignee: "alice" }, b: { assignee: "alice" }, c: {} },
+    });
+    const outside = { cwd: sandbox.root };
+    const elsewhere = await sandbox.runWith(outside, "-C", "repo");
+    expect(plain(elsewhere.stdout)).toContain("on you 0 · in work 0");
+
+    const asAlice = await sandbox.run("--as", "alice");
+    expect(plain(asAlice.stdout).split("\n").slice(0, 2)).toEqual([
+      ".tasks · repo · you are alice via tester",
+      "on you 2 · in work 0 · ready to take 3 · backlog 0",
+    ]);
+    expect(await count({}, "mine", "--as", "alice")).toBe(2);
+
+    // Like any read: nothing written without a session, a heartbeat with one.
+    expect(await sandbox.exists(".tasks/.locks")).toBe(false);
+    expect((await sandbox.run("--session", "s1")).code).toBe(0);
+    expect((await readSession(sandbox.tasksDir, "s1")).exists).toBe(true);
+  });
+
+  it.each([
+    ["outside a tree", async () => {}, "No .tasks/ directory found"],
+    [
+      "in a v1 tree",
+      async (s: Sandbox) => s.write(".tasks/config.yml", "statuses: [OPEN]\n"),
+      "is a .tasks v1 tree",
+    ],
+    [
+      "in a tree of a newer version",
+      async (s: Sandbox) => s.write(".tasks/config.yml", "version: 3\n"),
+      "version 3 is not supported",
+    ],
+    [
+      "with an invalid config.yml",
+      async (s: Sandbox) =>
+        s.write(".tasks/config.yml", "version: 2\nbogus: true\n"),
+      'unknown key "bogus"',
+    ],
+  ])("prints the grouped help, exit 0, %s", async (_where, prepare, reason) => {
+    sandbox = await makeSandbox();
+    await prepare(sandbox);
+    const result = await sandbox.run();
+    expect(result.code).toBe(ExitCode.Success);
+    expect(result.stdout).toBe("");
+    const text = plain(result.stderr);
+    expect(text).toContain("Usage: tasks [options] [command]");
+    expect(text).toContain("\nLook:\n  tree ");
+    // The help, and under it why there is no screen; never an error mark.
+    expect(text).toContain(`No status to show here:`);
+    expect(text).toContain(reason);
+    expect(text).not.toContain("✗");
+    // A command that reads such a tree is refused as before.
+    const listed = await sandbox.run("list");
+    expect(listed.code).not.toBe(ExitCode.Success);
+  });
+
+  it("prints the help when no actor can be told, and with an actor that fails the pattern", async () => {
+    sandbox = await treeSandbox({ tasks: { a: {} } });
+    const bad = await sandbox.runWith({ env: { TASKS_ACTOR: "two words" } });
+    expect(bad.code).toBe(ExitCode.Success);
+    expect(bad.stdout).toBe("");
+    expect(plain(bad.stderr)).toContain("No status to show here: Invalid");
+  });
+
+  it("leaves everything else to the parser: --json, an unknown command, a missing value", async () => {
+    sandbox = await treeSandbox({ tasks: { a: {} } });
+    const json = await sandbox.run("--json");
+    expect(json.code).toBe(ExitCode.Usage);
+    expect(envelope(json).error).toMatchObject({
+      code: "USAGE",
+      details: { kind: "parser" },
+    });
+    const typo = await sandbox.run("lst");
+    expect(typo.code).toBe(ExitCode.Usage);
+    expect(typo.stderr).toContain("(Did you mean list?)");
+    expect((await sandbox.run("--as")).code).toBe(ExitCode.Usage);
+    expect((await sandbox.run("-C")).code).toBe(ExitCode.Usage);
+  });
+});
+
+describe("arguments a command does not take", () => {
+  const TWO: TreeSpec = {
+    tasks: {
+      a: {},
+      b: {},
+      late: { status: "BACKLOG" },
+      later: { status: "BACKLOG" },
+    },
+  };
+
+  it.each([
+    [["done", "a", "b", "-m", "x"], "a", "DONE"],
+    [["defer", "a", "b"], "a", "BACKLOG"],
+    [["schedule", "late", "later"], "late", "TODO"],
+    [["show", "a", "b"], "a", "TODO"],
+  ] as const)(
+    "%j acts on the first task as it always did and names the other",
+    async (argv, first, status) => {
+      const other = argv[2];
+      sandbox = await treeSandbox(TWO);
+      const before = await sandbox.read(`.tasks/${other}/task.md`);
+
+      const human = await sandbox.run(...argv);
+      expect(human.code).toBe(ExitCode.Success);
+      expect(plain(human.stdout)).toContain(first);
+      expect(plain(human.stderr)).toBe(
+        `! ignored ${other}: ${argv[0]} takes one task; run it once for each task.\n`,
+      );
+      expect(await sandbox.read(`.tasks/${other}/task.md`)).toBe(before);
+      expect(await sandbox.exists(`.tasks/${other}/log.md`)).toBe(false);
+
+      await sandbox.cleanup();
+      sandbox = await treeSandbox(TWO);
+      const json = await sandbox.run(...argv, "--json");
+      expect(json.code).toBe(ExitCode.Success);
+      expect(json.stderr).toBe("");
+      expect(json.json()).toMatchObject({
+        id: first,
+        status,
+        ignored: [other],
+      });
+      expect(await sandbox.read(`.tasks/${other}/task.md`)).toBe(before);
+    },
+  );
+
+  it("names every unused argument, and says what the command takes", async () => {
+    sandbox = await treeSandbox(TWO);
+    const three = await sandbox.run("show", "a", "b", "late");
+    expect(plain(three.stderr)).toContain(
+      "ignored b, late: show takes one task",
+    );
+
+    const none = await sandbox.run("ready", "a");
+    expect(none.code).toBe(ExitCode.Success);
+    expect(plain(none.stderr)).toBe("! ignored a: ready takes no arguments.\n");
+    expect((await sandbox.run("ready", "a", "--json")).json()).toMatchObject({
+      count: 2,
+      ignored: ["a"],
+    });
+
+    const pair = await sandbox.run("assign", "a", "alice", "bob");
+    expect(pair.code).toBe(ExitCode.Success);
+    expect(plain(pair.stderr)).toBe(
+      "! ignored bob: assign takes <task> <actor>.\n",
+    );
+    const nested = await sandbox.run("dep", "list", "a", "b", "--json");
+    expect(nested.json()).toMatchObject({ id: "a", ignored: ["b"] });
+  });
+
+  it("keeps a document that ignored nothing as it was", async () => {
+    sandbox = await treeSandbox(TWO);
+    for (const argv of [["show", "a"], ["list"], ["actors"]]) {
+      const result = await sandbox.run(...argv, "--json");
+      expect(result.json<object>(), argv.join(" ")).not.toHaveProperty(
+        "ignored",
+      );
+      expect(result.stderr).toBe("");
+    }
+    // A variadic argument takes every word: nothing is left over.
+    const note = await sandbox.run("note", "a", "three", "more", "words");
+    expect(note.stderr).toBe("");
+    const dep = await sandbox.run("dep", "add", "a", "b", "late", "--json");
+    expect(dep.json<object>()).not.toHaveProperty("ignored");
+  });
+
+  it("reports a refusal with its own exit code, and the unused argument beside it", async () => {
+    sandbox = await treeSandbox(TWO);
+    const human = await sandbox.run("pause", "a", "b", "-m", "x");
+    expect(human.code).toBe(ExitCode.Conflict);
+    const lines = plain(human.stderr).trimEnd().split("\n");
+    expect(lines[0]).toMatch(/^✗ Cannot pause a/);
+    expect(lines[1]).toBe(
+      "! ignored b: pause takes one task; run it once for each task.",
+    );
+
+    const json = await sandbox.run("pause", "a", "b", "-m", "x", "--json");
+    expect(json.code).toBe(ExitCode.Conflict);
+    const document = JSON.parse(json.stderr) as ErrorJson & {
+      ignored?: string[];
+    };
+    expect(json.stdout).toBe("");
+    expect(document.error.details).toMatchObject({
+      kind: "illegal-transition",
+    });
+    expect(document.ignored).toEqual(["b"]);
+  });
+
+  it("warns a person whose line carries --json as an argument, not as the option", async () => {
+    sandbox = await treeSandbox(TWO);
+    const delimited = await sandbox.run("show", "a", "--", "b", "--json");
+    expect(delimited.code).toBe(ExitCode.Success);
+    expect(plain(delimited.stdout)).toContain("a");
+    expect(plain(delimited.stderr)).toBe(
+      "! ignored b: show takes one task; run it once for each task.\n",
+    );
+
+    const message = await sandbox.run("cancel", "a", "-m", "--json", "b");
+    expect(message.code).toBe(ExitCode.Success);
+    expect(plain(message.stderr)).toBe(
+      "! ignored b: cancel takes one task; run it once for each task.\n",
+    );
+    expect(await sandbox.read(".tasks/a/log.md")).toContain("--json");
+  });
+
+  it("refuses what it refused before, without a word about arguments", async () => {
+    sandbox = await treeSandbox(TWO);
+    const next = await sandbox.run("claim", "a", "--next", "--json");
+    expect(next.code).toBe(ExitCode.Usage);
+    expect(JSON.parse(next.stderr)).not.toHaveProperty("ignored");
+    const unknown = await sandbox.run("show", "a", "b", "--bogus", "--json");
+    expect(unknown.code).toBe(ExitCode.Usage);
+    expect(JSON.parse(unknown.stderr)).not.toHaveProperty("ignored");
+    // A group without its subcommand: `--json` shaped the answer, so it is
+    // not named as ignored.
+    for (const group of ["dep", "after", "hooks", "skill", "completion"]) {
+      const bare = await sandbox.run(group, "--json");
+      expect(bare.code, group).toBe(ExitCode.Usage);
+      expect(bare.stdout, group).toBe("");
+      expect(JSON.parse(bare.stderr), group).not.toHaveProperty("ignored");
+    }
+    // What such a group was given beside it still is.
+    const extra = await sandbox.run("dep", "--bogus", "--json");
+    expect(JSON.parse(extra.stderr)).toMatchObject({ ignored: ["--bogus"] });
   });
 });
 
@@ -797,7 +1230,7 @@ describe("show", () => {
       updated: "2026-01-01T00:00:00Z",
       path: path.join(sandbox.tasksDir, "a"),
       situation: "blocked",
-      blocked_by: [{ ref: "b", reason: "not-done", status: "TODO" }],
+      blocked_by: [{ ref: "b", task: "b", reason: "not-done", status: "TODO" }],
       ready: false,
       effective_priority: "high",
       held_by: null,
@@ -808,6 +1241,7 @@ describe("show", () => {
       closable: false,
       liveness: null,
       last_seen: null,
+      yours: null,
       last_entry: {
         time: "2026-01-02T00:00:00Z",
         actor: "tester",
@@ -821,6 +1255,115 @@ describe("show", () => {
     });
   });
 
+  it("prints an archived task's references as the command line takes them", async () => {
+    sandbox = await treeSandbox({
+      tasks: {},
+      archived: { old: { status: "CANCELLED", depends_on: ["../backend:x"] } },
+    });
+    await sandbox.project("backend", "../backend", { tasks: { x: {} } });
+    const out = plain((await sandbox.run("show", "old", "--archived")).stdout);
+    expect(out).toMatch(/depends on\s+backend:x/);
+    expect(out).not.toContain("../backend:x");
+  });
+
+  it("says where a paused task stands: its last entry and its state.md", async () => {
+    const log = [
+      "## 2026-01-01T00:00:00Z tester",
+      "new: TODO",
+      "",
+      "## 2026-01-03T10:00:00Z agent via alice s:s7",
+      "handoff tester: IN_PROGRESS → PAUSED",
+      "The table is in design.md; pick a rounding rule.",
+      "",
+    ].join("\n");
+    sandbox = await treeSandbox({
+      tasks: {
+        "ops/round": {
+          status: "PAUSED",
+          assignee: "tester",
+          state: true,
+          log,
+        },
+        "ops/fresh": {},
+        "ops/noted": { log: "## 2026-01-02T00:00:00Z tester\n\n" },
+      },
+    });
+    await sandbox.age(".tasks/ops/round/state.md", 3 * 60);
+
+    const lines = plain((await sandbox.run("show", "ops/round")).stdout).split(
+      "\n",
+    );
+    const field = (label: string) =>
+      lines.find((line) => line.startsWith(`  ${label} `))?.trim();
+    // Who, on whose behalf, when, and the line that names what happened;
+    // the entry's further lines are `log`'s and `resume`'s.
+    expect(field("last entry")).toMatch(
+      /^last entry\s+agent via alice · \d+(mo|y) ago · handoff tester: IN_PROGRESS → PAUSED$/,
+    );
+    expect(field("state.md")).toMatch(
+      /^state\.md\s+written 3h ago · `tasks resume ops\/round` prints it$/,
+    );
+    expect(lines.join("\n")).not.toContain("pick a rounding rule");
+    // After the timestamps, before the path.
+    const at = (label: string) =>
+      lines.findIndex((line) => line.startsWith(`  ${label} `));
+    expect(at("updated")).toBeLessThan(at("last entry"));
+    expect(at("last entry")).toBeLessThan(at("state.md"));
+    expect(at("state.md")).toBeLessThan(at("path"));
+
+    // No state.md, no such line; no log, no last entry.
+    const fresh = plain((await sandbox.run("show", "ops/fresh")).stdout);
+    expect(fresh).not.toMatch(/^ {2}state\.md /m);
+    expect(fresh).not.toMatch(/^ {2}last entry /m);
+    // An entry without text still says who and when.
+    expect(plain((await sandbox.run("show", "ops/noted")).stdout)).toMatch(
+      /^ {2}last entry\s+tester · \d+(mo|y) ago$/m,
+    );
+    // The JSON is as it was: the entry whole, nothing about the file's age.
+    const json = (
+      await sandbox.run("show", "ops/round", "--json")
+    ).json<ShowJson>();
+    expect(json.last_entry?.text).toBe(
+      "handoff tester: IN_PROGRESS → PAUSED\nThe table is in design.md; pick a rounding rule.",
+    );
+    expect(Object.keys(json)).not.toContain("state_written");
+  });
+
+  it("keeps the last entry on one line in a terminal, cutting the text and never who or when", async () => {
+    const text =
+      "Compared the three retry schedules against the last quarter. ".repeat(6);
+    sandbox = await treeSandbox({
+      tasks: {
+        "ops/long": { log: `## 2026-01-02T00:00:00Z tester\n${text}\n` },
+      },
+    });
+    const narrow = await asTerminal({ stdout: 80 }, () =>
+      sandbox.run("show", "ops/long"),
+    );
+    const line = plain(narrow.stdout)
+      .split("\n")
+      .find((candidate) => candidate.startsWith("  last entry"))!;
+    expect(line.length).toBe(80);
+    expect(line).toMatch(
+      /^ {2}last entry\s+tester · \d+(mo|y) ago · Compared the three/,
+    );
+    expect(line.endsWith("…")).toBe(true);
+    // Piped, nothing is cut.
+    const piped = plain((await sandbox.run("show", "ops/long")).stdout);
+    expect(piped).toContain(text.trimEnd());
+  });
+
+  it("names an archived task's state.md without the command that reads live tasks", async () => {
+    sandbox = await treeSandbox({
+      archived: { old: { status: "DONE", state: true } },
+    });
+    const shown = plain(
+      (await sandbox.run("show", "old", "--archived")).stdout,
+    );
+    expect(shown).toMatch(/^ {2}state\.md\s+written (just now|\d+\w+ ago)$/m);
+    expect(shown).not.toContain("tasks resume");
+  });
+
   it("prints the stored status beside the situation", async () => {
     sandbox = await treeSandbox({
       tasks: { a: { status: "PAUSED", state: true, depends_on: ["b"] }, b: {} },
@@ -829,6 +1372,39 @@ describe("show", () => {
     expect(out).toMatch(/status\s+PAUSED/);
     expect(out).toMatch(/situation\s+blocked by b/);
     expect(out).toContain("# a");
+  });
+
+  it("prints references as the command line takes them and keeps the JSON as stored", async () => {
+    sandbox = await treeSandbox({
+      tasks: {
+        a: { depends_on: ["../backend:x"], finishes_after: ["../bare:q"] },
+        b: {},
+      },
+    });
+    await sandbox.project("backend", "../backend", {
+      tasks: { x: { depends_on: ["../repo:b", "y"] }, y: {} },
+    });
+    // A sibling tree nothing lists: reached by its path, read-only, and named
+    // by that path.
+    await writeTree(path.join(sandbox.root, "bare", ".tasks"), {
+      tasks: { q: {} },
+    });
+
+    const shown = plain((await sandbox.run("show", "a")).stdout);
+    expect(shown).toMatch(/depends on\s+backend:x/);
+    expect(shown).toMatch(/finishes after\s+\.\.\/bare:q/);
+    expect(plain((await sandbox.run("resume", "a")).stdout)).toMatch(
+      /depends on\s+backend:x/,
+    );
+    expect(plain((await sandbox.run("dep", "list", "a")).stdout)).toContain(
+      "backend:x",
+    );
+    // A foreign task's references, from here: ours bare, its own by alias.
+    const foreign = plain((await sandbox.run("show", "backend:x")).stdout);
+    expect(foreign).toMatch(/depends on\s+b, backend:y/);
+    expect(
+      (await sandbox.run("show", "a", "--json")).json<ShowJson>().depends_on,
+    ).toEqual(["../backend:x"]);
   });
 
   it("resolves a unique suffix and names the candidates of an ambiguous one", async () => {
@@ -844,6 +1420,165 @@ describe("show", () => {
       argument: "tests",
       candidates: ["a/tests", "b/tests"],
     });
+  });
+
+  it("names the tasks whose id contains what was typed, and still exits 3", async () => {
+    sandbox = await treeSandbox({
+      tasks: {
+        "ops/payments/refund-round-rounding": {},
+        "ops/ledger/refund-round": {},
+        "docs/glossary": {},
+      },
+    });
+    await sandbox.project("api", "../api", {
+      tasks: { "search/index-docs": {} },
+    });
+    // Part of a last name: one task holds it.
+    const one = await sandbox.run("show", "rounding", "--json");
+    expect(one.code).toBe(ExitCode.NotFound);
+    expect(envelope(one).error.details).toEqual({
+      argument: "rounding",
+      candidates: ["ops/payments/refund-round-rounding"],
+    });
+    const human = await sandbox.run("show", "rounding");
+    expect(human.code).toBe(ExitCode.NotFound);
+    expect(plain(human.stderr)).toContain(
+      'No task matches "rounding". The id that contains it is ops/payments/refund-round-rounding.',
+    );
+    // Every command that takes a task answers so, a write included.
+    const done = await sandbox.run("done", "gloss", "-m", "x", "--json");
+    expect(done.code).toBe(ExitCode.NotFound);
+    expect(envelope(done).error.details).toMatchObject({
+      candidates: ["docs/glossary"],
+    });
+    // In a listed project the candidates carry its alias.
+    const foreign = await sandbox.run("show", "api:index", "--json");
+    expect(envelope(foreign).error.details).toEqual({
+      argument: "api:index",
+      candidates: ["api:search/index-docs"],
+    });
+    // Nothing near: the answer it always gave.
+    expect(envelope(await sandbox.run("show", "nope", "--json")).error).toEqual(
+      {
+        code: "NOT_FOUND",
+        message: 'No task matches "nope".',
+        details: { argument: "nope" },
+      },
+    );
+  });
+
+  it("offers the candidates in a listed project with its alias, in every command", async () => {
+    sandbox = await treeSandbox({ tasks: { "group/code": {} } });
+    await sandbox.project("peer", "../peer", { tasks: { "group/code": {} } });
+    const runs: string[][] = [
+      ["show", "peer:cod"],
+      ["priority", "peer:cod", "high"],
+      ["edit", "peer:cod"],
+      ["delete", "peer:cod"],
+      ["assign", "peer:cod", "tester"],
+      ["defer", "peer:cod"],
+      ["note", "peer:cod", "A thought"],
+      ["dep", "add", "peer:group/code", "peer:cod"],
+    ];
+    for (const args of runs) {
+      const result = await sandbox.runWith(
+        { env: { VISUAL: "true" } },
+        ...args,
+        "--json",
+      );
+      const what = args.join(" ");
+      expect(result.code, what).toBe(ExitCode.NotFound);
+      // Following the candidate addresses the listed project, not the
+      // local tree's task of the same id.
+      expect(envelope(result).error.details, what).toEqual({
+        argument: "peer:cod",
+        candidates: ["peer:group/code"],
+      });
+    }
+    // An ambiguous suffix names its candidates the same way.
+    await sandbox.project("peer", "../peer", {
+      tasks: { "group/code": {}, "other/code": {} },
+    });
+    const ambiguous = await sandbox.run(
+      "priority",
+      "peer:code",
+      "high",
+      "--json",
+    );
+    expect(ambiguous.code).toBe(ExitCode.Usage);
+    expect(envelope(ambiguous).error.details).toEqual({
+      argument: "peer:code",
+      candidates: ["peer:group/code", "peer:other/code"],
+    });
+  });
+
+  it("names the argument of a refusal as it was typed, by the alias that was typed, in every command", async () => {
+    sandbox = await treeSandbox({ tasks: { local: {} } });
+    await sandbox.project("first", "../peer", {
+      tasks: { "group/code": {}, apricot: { status: "CANCELLED" } },
+    });
+    expect((await sandbox.run("archive", "first:apricot")).code).toBe(0);
+    // One checkout under two aliases, which `validate` warns of and every
+    // command reads: output names it by the first, a refusal by the one typed.
+    await sandbox.write(
+      ".tasks/config.yml",
+      "version: 2\nprojects:\n  first: ../peer\n  second: ../peer\n",
+    );
+    const near = { argument: "second:cod", candidates: ["second:group/code"] };
+    const runs: Array<[string[], Record<string, unknown>, string]> = [
+      [["show", "second:cod"], near, 'No task matches "second:cod".'],
+      [
+        ["priority", "second:cod", "high"],
+        near,
+        'No task matches "second:cod".',
+      ],
+      [["delete", "second:cod"], near, 'No task matches "second:cod".'],
+      [["edit", "second:cod"], near, 'No task matches "second:cod".'],
+      [
+        ["state", "second:cod", "--edit"],
+        near,
+        'No task matches "second:cod".',
+      ],
+      [
+        ["dep", "add", "second:group/code", "second:cod"],
+        near,
+        'No task matches "second:cod".',
+      ],
+      [
+        ["move", "second:cod", "second:elsewhere"],
+        { argument: "second:cod" },
+        'No task or group matches "second:cod"',
+      ],
+      [
+        ["restore", "second:apri"],
+        { id: "second:apri", archived: true },
+        'No archived task "second:apri".',
+      ],
+      [
+        ["purge", "second:apri"],
+        { id: "second:apri", archived: true },
+        "Nothing is archived at second:apri.",
+      ],
+      [
+        ["show", "second:apri", "--archived"],
+        { id: "second:apri", archived: false },
+        "Nothing is archived at second:apri.",
+      ],
+    ];
+    for (const [args, details, message] of runs) {
+      const result = await sandbox.runWith(
+        { env: { VISUAL: "true" } },
+        ...args,
+        "--json",
+      );
+      const what = args.join(" ");
+      expect(result.code, what).toBe(ExitCode.NotFound);
+      expect(envelope(result).error.details, what).toMatchObject(details);
+      expect(envelope(result).error.message, what).toContain(message);
+    }
+    // What succeeds names the project as it always did.
+    const shown = await sandbox.run("show", "second:code", "--json");
+    expect(shown.json<{ id: string }>().id).toBe("first:group/code");
   });
 
   it("fails as not found for a missing task and for an archived-only path", async () => {
@@ -915,9 +1650,7 @@ describe("show", () => {
     });
     const listed = await sandbox.run("list");
     expect(listed.code).toBe(ExitCode.Success);
-    expect(plain(listed.stdout)).toContain(
-      "old not shown: a .tasks v1 tree; upgrade it with `tasks migrate old`",
-    );
+    expect(plain(listed.stdout)).toContain("not shown: old (v1)");
   });
 
   it("refuses a malformed manifest as a conflict naming the file", async () => {
@@ -1006,6 +1739,7 @@ describe("resume", () => {
       (await sandbox.run("resume", "program/epic/task")).stdout,
     );
     const order = [
+      "Do it.",
       "Ancestors",
       "program/epic ",
       "Children",
@@ -1113,6 +1847,26 @@ describe("ready", () => {
     ]);
     expect(json.tasks.every((task) => task.ready)).toBe(true);
     expect(json.tasks[0]?.effective_priority).toBe("urgent");
+  });
+
+  it("keeps with --priority the ready tasks at that effective level or above", async () => {
+    sandbox = await treeSandbox({
+      tasks: {
+        hot: { priority: "urgent" },
+        "hot/part": {},
+        imp: { priority: "high" },
+        plain: {},
+        stuck: { priority: "urgent", depends_on: ["plain"] },
+      },
+    });
+    expect(
+      ids(await sandbox.run("ready", "--priority", "high", "--json")),
+    ).toEqual(["hot/part", "imp"]);
+    const urgent = collection(
+      await sandbox.run("ready", "--priority", "urgent", "--json"),
+    );
+    expect(urgent.count).toBe(1);
+    expect(urgent.tasks[0]?.id).toBe("hot/part");
   });
 
   it("offers only free, unblocked tasks outside held and unscheduled subtrees", async () => {
@@ -1307,6 +2061,12 @@ describe("mine", () => {
       "inbox",
     ]);
     expect(json.tasks[0]).toMatchObject({ liveness: "live" });
+    expect(json.tasks.map((task) => task.yours)).toEqual([
+      "this-session",
+      "elsewhere",
+      "inbox",
+      "inbox",
+    ]);
     expect(json.tasks[3]?.last_entry).toEqual({
       time: "2026-01-02T00:00:00Z",
       actor: "alice",
@@ -1316,22 +2076,111 @@ describe("mine", () => {
     });
 
     // Without a session, both claims are equally someone else's run.
-    expect(ids(await sandbox.run("mine", "--json"))).toEqual([
+    const sessionless = collection(await sandbox.run("mine", "--json"));
+    expect(sessionless.tasks.map((task) => task.id)).toEqual([
       "other-session",
       "this-session",
       "waiting",
       "inbox",
     ]);
+    expect(sessionless.tasks.map((task) => task.yours)).toEqual([
+      "elsewhere",
+      "elsewhere",
+      "inbox",
+      "inbox",
+    ]);
   });
 
-  it("renders each task's last log entry", async () => {
+  it("keeps an open task whose stale claim names the actor, as elsewhere", async () => {
+    sandbox = await treeSandbox({
+      tasks: {
+        stale: { status: "TODO", claimed_by: "tester" },
+        theirs: { status: "TODO", claimed_by: "alice" },
+      },
+    });
+    const json = collection(await sandbox.session("s1")("mine", "--json"));
+    expect(json.tasks.map((task) => [task.id, task.yours])).toEqual([
+      ["stale", "elsewhere"],
+    ]);
+    const shown = await sandbox.run("show", "stale", "--json");
+    expect(shown.json<ShowJson>().yours).toBe("elsewhere");
+  });
+
+  it("carries yours on every reporting command, so ready names the inbox", async () => {
+    sandbox = await treeSandbox(MINE_TREE);
+    const ready = collection(await sandbox.session("s1")("ready", "--json"));
+    expect(
+      Object.fromEntries(ready.tasks.map((task) => [task.id, task.yours])),
+    ).toEqual({ waiting: "inbox", inbox: "inbox", free: null });
+    const shown = await sandbox.session("s1")("show", "this-session", "--json");
+    expect(shown.json<ShowJson>().yours).toBe("this-session");
+    // A write answers with the task as the writer now sees it.
+    const claimed = await sandbox.session("s1")("claim", "free", "--json");
+    expect(claimed.code).toBe(ExitCode.Success);
+    expect(claimed.json<ShowJson>().yours).toBe("this-session");
+  });
+
+  it("is a plain table for a person: one line per task, no log text", async () => {
     sandbox = await treeSandbox(MINE_TREE);
     const out = plain((await sandbox.session("s1")("mine")).stdout);
-    expect(out).toMatch(/this-session\s+working by tester\s+live/);
-    expect(out).toContain("2026-01-02T00:00:00Z alice");
-    expect(out).toContain("Please deploy after the review.");
-    expect(out).toContain("2026-01-03T00:00:00Z tester s:s1");
-    expect(out).toContain("4 tasks");
+    const lines = out.trimEnd().split("\n");
+    // The heading, the four rows, a blank line and the footer.
+    expect(lines).toHaveLength(7);
+    expect(lines[0]).toMatch(/^ID\s+SITUATION\s+UPDATED\s+LABELS\s+TITLE$/);
+    expect(lines[1]).toMatch(/^this-session\s+working by tester\s+\S+\s+live/);
+    expect(lines[6]).toBe("4 tasks");
+    // What the entries say is for `show`, `log` and the JSON.
+    for (const text of [
+      "claim: TODO",
+      "Started on the schema.",
+      "assign tester",
+      "Please deploy after the review.",
+    ]) {
+      expect(out).not.toContain(text);
+    }
+  });
+
+  it("stays one line per task whatever the entries hold, at any width", async () => {
+    const long = "Сверил три варианта округления и свёл их в таблицу. "
+      .repeat(8)
+      .trimEnd();
+    expect(long.length).toBeGreaterThan(400);
+    const log = (text: string) =>
+      `## 2026-01-02T00:00:00Z agent s:s9\n${text}\n`;
+    sandbox = await treeSandbox({
+      tasks: {
+        "ops/payments/refund-round-rounding": {
+          status: "PAUSED",
+          state: true,
+          assignee: "tester",
+          log: log(`handoff tester: IN_PROGRESS → PAUSED\n${long}`),
+        },
+        "ops/payments/chargeback-evidence-upload": {
+          assignee: "tester",
+          log: log(`assign: tester\n${long}\n\n${long}`),
+        },
+      },
+    });
+    for (const width of [80, 100, 120, 160]) {
+      const mine = await asTerminal({ stdout: width }, () =>
+        sandbox.run("mine"),
+      );
+      const lines = plain(mine.stdout).trimEnd().split("\n");
+      // The heading and one line per task; the footer follows a blank line.
+      expect(lines.slice(0, lines.indexOf("")), String(width)).toHaveLength(3);
+      expect(mine.stdout, String(width)).not.toContain("Сверил");
+    }
+    // The JSON carries each entry whole, as it always did.
+    const json = collection(await sandbox.run("mine", "--json"));
+    expect(json.tasks.map((task) => task.last_entry?.text)).toEqual([
+      `handoff tester: IN_PROGRESS → PAUSED\n${long}`,
+      `assign: tester\n${long}\n\n${long}`,
+    ]);
+    expect(json.tasks[0]?.last_entry).toMatchObject({
+      time: "2026-01-02T00:00:00Z",
+      actor: "agent",
+      session: "s9",
+    });
   });
 
   it("follows --as, ignores the configured scope and spans the listed projects", async () => {
@@ -1437,6 +2286,97 @@ describe("list", () => {
     ).toEqual(["c1", "cl/x", "d1"]);
   });
 
+  it("shows a level an ancestor gives as the level itself, with no mark and no note", async () => {
+    sandbox = await treeSandbox({
+      tasks: {
+        hot: { priority: "urgent" },
+        "hot/part": {},
+        imp: { priority: "high" },
+        plain: {},
+      },
+    });
+    for (const argv of [["list"], ["tree"], ["ready"]]) {
+      const text = plain((await sandbox.run(...argv)).stdout);
+      const what = argv[0]!;
+      const row = (name: string) =>
+        text.split("\n").find((line) => line.trim().startsWith(`${name} `));
+      expect(row("hot/part") ?? row("part"), what).toMatch(/ urgent /);
+      // `ready` leaves out the epic, whose work is its part's.
+      if (what !== "ready") expect(row("hot"), what).toMatch(/ urgent /);
+      expect(row("imp"), what).toMatch(/ high /);
+      expect(text, what).not.toContain("(inherited)");
+      expect(text, what).not.toContain("*");
+    }
+
+    // The card gives both levels, index.md keeps the word, the JSON its fields.
+    expect(plain((await sandbox.run("show", "hot/part")).stdout)).toMatch(
+      /^ {2}priority +normal \(effective urgent\)$/m,
+    );
+    expect((await sandbox.run("reindex")).code).toBe(ExitCode.Success);
+    expect(
+      await fs.readFile(path.join(sandbox.tasksDir, "index.md"), "utf8"),
+    ).toContain("part · ready · urgent (inherited)");
+    const part = collection(await sandbox.run("list", "--json")).tasks.find(
+      (task) => task.id === "hot/part",
+    )!;
+    expect([part.priority, part.effective_priority]).toEqual([
+      "normal",
+      "urgent",
+    ]);
+  });
+
+  it("keeps with --priority the tasks at that effective level or above, narrowing the situation filters", async () => {
+    sandbox = await treeSandbox({
+      tasks: {
+        hot: { priority: "urgent" },
+        "hot/part": {},
+        imp: { priority: "high" },
+        plain: {},
+        slow: { priority: "low" },
+        stuck: { priority: "high", depends_on: ["plain"] },
+      },
+    });
+    // The inherited level counts: hot/part is urgent through its parent.
+    expect(
+      ids(await sandbox.run("list", "--priority", "high", "--json")),
+    ).toEqual(["hot", "hot/part", "imp", "stuck"]);
+    expect(
+      ids(await sandbox.run("list", "--priority", "low", "--json")),
+    ).toEqual(["hot", "hot/part", "imp", "plain", "slow", "stuck"]);
+    // With situation filters the level is a second condition, not an OR term.
+    expect(
+      ids(
+        await sandbox.run("list", "--blocked", "--priority", "high", "--json"),
+      ),
+    ).toEqual(["stuck"]);
+    expect(
+      ids(
+        await sandbox.run(
+          "list",
+          "--blocked",
+          "--ready",
+          "--priority",
+          "urgent",
+          "--json",
+        ),
+      ),
+    ).toEqual(["hot/part"]);
+  });
+
+  it("refuses a --priority outside the four levels", async () => {
+    sandbox = await treeSandbox({ tasks: { t: {} } });
+    const result = await sandbox.run("list", "--priority", "medium", "--json");
+    expect(result.code).toBe(ExitCode.Usage);
+    expect(envelope(result).error).toMatchObject({
+      message:
+        'Invalid --priority "medium": expected one of urgent, high, normal, low.',
+      details: {
+        priority: "medium",
+        allowed: ["urgent", "high", "normal", "low"],
+      },
+    });
+  });
+
   it("applies the configured scope, which --all lifts", async () => {
     sandbox = await treeSandbox({ ...SITUATION_TREE, scope: "op" });
     const scoped = collection(await sandbox.run("list", "--json"));
@@ -1515,7 +2455,7 @@ describe("list", () => {
       collection(await sandbox.run("list", "--local", "--json")).unavailable,
     ).toEqual([]);
     const out = plain((await sandbox.run("list")).stdout);
-    expect(out).toContain("gone not shown: not checked out");
+    expect(out).toContain("1 task · not shown: gone (not checked out)");
     expect(plain((await sandbox.run("list", "--local")).stdout)).not.toContain(
       "not shown",
     );
@@ -1523,6 +2463,20 @@ describe("list", () => {
 });
 
 describe("depth", () => {
+  it("tells from the top what waits or is blocked beneath an epic", async () => {
+    sandbox = await treeSandbox({
+      tasks: {
+        epic: {},
+        "epic/leaf": { status: "PAUSED", assignee: "bob", state: true },
+        "epic/deep/blocked": { depends_on: ["elsewhere"] },
+        elsewhere: {},
+      },
+    });
+    const out = plain((await sandbox.run("tree", "--top")).stdout);
+    expect(out).toMatch(/epic\s+open 0\/2\s+\S+\s+1 waiting · 1 blocked/);
+    expect(out).not.toContain("epic/leaf");
+  });
+
   it("limits list to a depth, --top being --depth 1, counted from the scope", async () => {
     sandbox = await treeSandbox({
       tasks: {
@@ -1696,6 +2650,944 @@ describe("tree", () => {
       await sandbox.run("tree", "--resolved", "--local", "--json"),
     );
     expect(resolved.tasks.map((task) => task.id)).toContain("epic/b");
+  });
+
+  it("gathers siblings under the group or project they share; groups are no level and the JSON has no such line", async () => {
+    sandbox = await treeSandbox({
+      tasks: { "ops/a": {}, "ops/b": {}, "platform/ci": {}, solo: {} },
+    });
+    await sandbox.project("backend", "../backend", { tasks: { k: {}, m: {} } });
+    const lines = plain((await sandbox.run("tree")).stdout).split("\n");
+    expect(lines.slice(0, 9)).toEqual([
+      expect.stringMatching(/^TASK\s+SITUATION/),
+      "ops/",
+      expect.stringMatching(/^ {2}a\s+ready/),
+      expect.stringMatching(/^ {2}b\s+ready/),
+      expect.stringMatching(/^platform\/ci\s+ready/),
+      expect.stringMatching(/^solo\s+ready/),
+      "backend:",
+      expect.stringMatching(/^ {2}k\s+ready/),
+      expect.stringMatching(/^ {2}m\s+ready/),
+    ]);
+    expect(plain((await sandbox.run("tree", "--top")).stdout)).toContain(
+      "\nops/\n  a ",
+    );
+    expect(ids(await sandbox.run("tree", "--top", "--json"))).toEqual([
+      "ops/a",
+      "ops/b",
+      "platform/ci",
+      "solo",
+      "backend:k",
+      "backend:m",
+    ]);
+  });
+});
+
+describe("time in overviews", () => {
+  const DATED: TreeSpec = {
+    tasks: {
+      a: { created: "2026-01-01T00:00:00Z", updated: "2026-03-01T00:00:00Z" },
+      b: { created: "2026-02-01T00:00:00Z", updated: "2026-01-15T00:00:00Z" },
+      c: { created: "2026-01-20T00:00:00Z", updated: "2026-02-10T00:00:00Z" },
+    },
+  };
+
+  it("orders list by a time with --sort, newest first, oldest first with --reverse", async () => {
+    sandbox = await treeSandbox(DATED);
+    expect(ids(await sandbox.run("list", "--json"))).toEqual(["a", "b", "c"]);
+    expect(
+      ids(await sandbox.run("list", "--sort", "updated", "--json")),
+    ).toEqual(["a", "c", "b"]);
+    expect(
+      ids(
+        await sandbox.run("list", "--sort", "updated", "--reverse", "--json"),
+      ),
+    ).toEqual(["b", "c", "a"]);
+    expect(
+      ids(await sandbox.run("list", "--sort", "created", "--json")),
+    ).toEqual(["b", "c", "a"]);
+  });
+
+  it("refuses --sort outside created and updated, and --reverse on its own", async () => {
+    sandbox = await treeSandbox({ tasks: { t: {} } });
+    const bad = await sandbox.run("list", "--sort", "title", "--json");
+    expect(bad.code).toBe(ExitCode.Usage);
+    expect(envelope(bad).error).toMatchObject({
+      message: 'Invalid --sort "title": expected created or updated.',
+      details: { sort: "title", allowed: ["created", "updated"] },
+    });
+    const alone = await sandbox.run("tree", "--reverse", "--json");
+    expect(alone.code).toBe(ExitCode.Usage);
+    expect(envelope(alone).error.message).toContain("--reverse without --sort");
+  });
+
+  it("bounds list by time with --updated-before and --created-since, in the grammar of --since", async () => {
+    sandbox = await treeSandbox(DATED);
+    // Strictly before: b, updated at that midnight, is not.
+    expect(
+      ids(
+        await sandbox.run("list", "--updated-before", "2026-02-10", "--json"),
+      ),
+    ).toEqual(["b"]);
+    // At or after; the rows keep the tree order.
+    expect(
+      ids(await sandbox.run("list", "--created-since", "2026-01-20", "--json")),
+    ).toEqual(["b", "c"]);
+    expect(
+      ids(
+        await sandbox.run(
+          "list",
+          "--created-since",
+          "2026-01-20",
+          "--updated-before",
+          "2026-02-01",
+          "--json",
+        ),
+      ),
+    ).toEqual(["b"]);
+    // A duration counts back from now, so every task of 2026 is before it.
+    expect(
+      ids(await sandbox.run("list", "--updated-before", "1d", "--json")),
+    ).toEqual(["a", "b", "c"]);
+    const bad = await sandbox.run("list", "--created-since", "soon", "--json");
+    expect(bad.code).toBe(ExitCode.Usage);
+    expect(envelope(bad).error.details).toEqual({
+      option: "--created-since",
+      value: "soon",
+    });
+  });
+
+  it("orders siblings in tree with --sort and keeps the nesting", async () => {
+    sandbox = await treeSandbox({
+      tasks: {
+        epic: { created: "2026-01-01T00:00:00Z" },
+        "epic/a": { created: "2026-01-02T00:00:00Z" },
+        "epic/b": { created: "2026-01-03T00:00:00Z" },
+        solo: { created: "2026-02-01T00:00:00Z" },
+      },
+    });
+    const lines = plain(
+      (await sandbox.run("tree", "--sort", "created")).stdout,
+    ).split("\n");
+    const at = (re: RegExp) => lines.findIndex((line) => re.test(line));
+    expect(at(/^solo\s/)).toBeLessThan(at(/^epic\s/));
+    expect(at(/^epic\s/)).toBeLessThan(at(/^ {2}b\s/));
+    expect(at(/^ {2}b\s/)).toBeLessThan(at(/^ {2}a\s/));
+    const reversed = plain(
+      (await sandbox.run("tree", "--sort", "created", "--reverse")).stdout,
+    ).split("\n");
+    expect(reversed.findIndex((line) => /^epic\s/.test(line))).toBeLessThan(
+      reversed.findIndex((line) => /^solo\s/.test(line)),
+    );
+    // The JSON is the same nesting flattened, in the same order.
+    expect(
+      ids(await sandbox.run("tree", "--sort", "created", "--json")),
+    ).toEqual(["solo", "epic", "epic/b", "epic/a"]);
+    expect(
+      ids(
+        await sandbox.run("tree", "--sort", "created", "--reverse", "--json"),
+      ),
+    ).toEqual(["epic", "epic/a", "epic/b", "solo"]);
+  });
+
+  it("shows UPDATED after the situation in every overview, CREATED beside it when created is the key or the bound", async () => {
+    sandbox = await treeSandbox({
+      tasks: {
+        t: { created: "2026-01-01T00:00:00Z", updated: "2026-01-02T00:00:00Z" },
+        w: { status: "IN_PROGRESS" },
+      },
+    });
+    for (const argv of [["list"], ["ready"], ["tree"], ["mine"]]) {
+      const out = plain((await sandbox.run(...argv)).stdout);
+      expect(out, argv.join(" ")).toMatch(/SITUATION\s+UPDATED\s+TITLE/);
+      expect(out, argv.join(" ")).not.toContain("CREATED");
+    }
+    const sorted = plain(
+      (await sandbox.run("list", "--sort", "created")).stdout,
+    );
+    expect(sorted).toMatch(/SITUATION\s+CREATED\s+UPDATED\s+TITLE/);
+    const bounded = plain(
+      (await sandbox.run("list", "--created-since", "2025-01-01")).stdout,
+    );
+    expect(bounded).toMatch(/CREATED\s+UPDATED/);
+    const tree = plain((await sandbox.run("tree", "--sort", "created")).stdout);
+    expect(tree).toMatch(/CREATED\s+UPDATED/);
+    // The cell is a compact age; the JSON keeps its timestamps and gains nothing.
+    const row = plain((await sandbox.run("list")).stdout)
+      .split("\n")
+      .find((line) => /^\s?t\s/.test(line));
+    expect(row).toMatch(/\s\d+(m|h|d|w|mo|y)\s/);
+    const json = collection(
+      await sandbox.run("list", "--sort", "updated", "--json"),
+    );
+    expect(Object.keys(json)).toEqual([
+      "scope",
+      "projects",
+      "count",
+      "tasks",
+      "malformed",
+      "unavailable",
+    ]);
+    expect(json.tasks[0]).toMatchObject({
+      created: "2026-01-01T00:00:00Z",
+      updated: "2026-01-02T00:00:00Z",
+    });
+  });
+});
+
+describe("overview width", () => {
+  it("cuts nothing when stdout is not a terminal", async () => {
+    const title = `A title long enough to wrap any terminal ${"x".repeat(160)}`;
+    sandbox = await treeSandbox({
+      tasks: { long: { title }, "long/part": { title } },
+    });
+    for (const argv of [["list"], ["ready"], ["tree"]]) {
+      const out = plain((await sandbox.run(...argv)).stdout);
+      expect(out, argv.join(" ")).toContain(title);
+      expect(out, argv.join(" ")).not.toContain("…");
+    }
+  });
+});
+
+describe("overview columns", () => {
+  const PLAIN: TreeSpec = {
+    tasks: {
+      "ops/a": {},
+      "ops/b": { status: "BACKLOG" },
+      "ops/c": { assignee: "tester" },
+    },
+  };
+  const OVERVIEWS = [["list"], ["ready"], ["tree"], ["mine"]];
+
+  function heading(text: string): string[] {
+    return plain(text)
+      .split("\n")[0]!
+      .trim()
+      .split(/\s{2,}/);
+  }
+
+  it("print neither PRIORITY nor LABELS while no row has a value there", async () => {
+    sandbox = await treeSandbox(PLAIN);
+    for (const argv of OVERVIEWS) {
+      const out = (await sandbox.run(...argv)).stdout;
+      expect(heading(out), argv.join(" ")).toEqual([
+        argv[0] === "tree" ? "TASK" : "ID",
+        "SITUATION",
+        "UPDATED",
+        "TITLE",
+      ]);
+    }
+  });
+
+  it("bring PRIORITY back as soon as one task has a level other than normal", async () => {
+    sandbox = await treeSandbox(PLAIN);
+    expect((await sandbox.run("priority", "ops/c", "high")).code).toBe(0);
+    for (const argv of OVERVIEWS) {
+      const out = (await sandbox.run(...argv)).stdout;
+      expect(heading(out), argv.join(" ")).toEqual([
+        argv[0] === "tree" ? "TASK" : "ID",
+        "SITUATION",
+        "UPDATED",
+        "PRIORITY",
+        "TITLE",
+      ]);
+      expect(plain(out), argv.join(" ")).toMatch(/\bc\s.*\shigh\s/);
+    }
+    // A listing the high task is not in has nothing to show in the column.
+    const backlog = (await sandbox.run("list", "--backlog")).stdout;
+    expect(heading(backlog)).not.toContain("PRIORITY");
+  });
+
+  it("bring LABELS back as soon as one row carries a label, each on its own", async () => {
+    sandbox = await treeSandbox({
+      tasks: { ...PLAIN.tasks, "ops/d": { state: true } },
+    });
+    for (const argv of [["list"], ["ready"], ["tree"]]) {
+      const out = (await sandbox.run(...argv)).stdout;
+      expect(heading(out), argv.join(" ")).toEqual([
+        argv[0] === "tree" ? "TASK" : "ID",
+        "SITUATION",
+        "UPDATED",
+        "LABELS",
+        "TITLE",
+      ]);
+      expect(plain(out)).toMatch(/\bd\s+ready\s+\S+\s+started\s/);
+    }
+  });
+
+  it("give the freed width to the title", async () => {
+    const title = "A title that needs the whole of the line it is given";
+    sandbox = await treeSandbox({
+      tasks: {
+        "ops/payments/refund-round-rounding": { title },
+        "ops/payments/other": { title: "Short" },
+      },
+    });
+    /** The title as the row of the long task shows it at 80 columns. */
+    const shownTitle = async (): Promise<string> => {
+      const listed = await asTerminal({ stdout: 80 }, () =>
+        sandbox.run("list"),
+      );
+      const row = plain(listed.stdout)
+        .split("\n")
+        .find((line) => line.startsWith("ops/payments/refund-round-rounding"))!;
+      expect(row.length).toBeLessThanOrEqual(80);
+      return row.slice(row.lastIndexOf("  ") + 2);
+    };
+    // Id, situation and age leave the title what is left of 80 columns.
+    const free = await shownTitle();
+    expect(free).toBe("A title that needs the …");
+    // One row with a priority brings the column back: ten columns less.
+    await sandbox.run("priority", "ops/payments/other", "low");
+    const squeezed = await shownTitle();
+    expect(squeezed).toBe("A title that …");
+    expect(free.length - squeezed.length).toBe("PRIORITY".length + 2);
+  });
+});
+
+describe("--ids", () => {
+  /** Flat under groups, long ids and long titles: a tree as a person keeps one. */
+  const LONG: TreeSpec = {
+    tasks: {
+      "ops/payments/chargeback-evidence-upload": {
+        title: "Upload chargeback evidence within the deadline",
+        assignee: "tester",
+      },
+      "ops/payments/refund-round-rounding": {
+        title: "Округление возвратов при частичном возврате",
+      },
+      "ops/ledger-reconciliation/daily-close-export": {
+        title: "Экспорт ежедневного закрытия для finance",
+        assignee: "tester",
+      },
+      "ops/ledger-reconciliation/monthly-export": {
+        title: "Monthly export of the ledger for the auditors",
+      },
+      "ops/payments-reconciliation/monthly-export": {
+        title: "Monthly export of reconciled payments for finance",
+      },
+      "billing/subscriptions/trial-extension-rules": {
+        title: "Rules for extending a trial",
+        assignee: "tester",
+      },
+      export: { title: "A task at the top, named like a last name" },
+      "docs/export": { title: "How to export" },
+    },
+  };
+  /** The shortest name the command line accepts for each task of `LONG`. */
+  const SHORT: Record<string, string> = {
+    "ops/payments/chargeback-evidence-upload": "chargeback-evidence-upload",
+    "ops/payments/refund-round-rounding": "refund-round-rounding",
+    "ops/ledger-reconciliation/daily-close-export": "daily-close-export",
+    // Two tasks end alike: as many names as tell them apart.
+    "ops/ledger-reconciliation/monthly-export":
+      "ledger-reconciliation/monthly-export",
+    "ops/payments-reconciliation/monthly-export":
+      "payments-reconciliation/monthly-export",
+    "billing/subscriptions/trial-extension-rules": "trial-extension-rules",
+    // An exact id wins on the command line, so `export` is the task at the
+    // top and the one beneath `docs` keeps its group.
+    export: "export",
+    "docs/export": "docs/export",
+  };
+  const FLAT = [["list"], ["ready"], ["mine"]];
+  const HINT =
+    "wider than this terminal; --ids short prints the shortest name of each task";
+
+  /** The heading of the first column, then the first cell of every row. */
+  function firstColumn(text: string): string[] {
+    const lines = plain(text).split("\n");
+    const end = lines.indexOf("");
+    return lines
+      .slice(0, end === -1 ? undefined : end)
+      .map((line) => line.split(/\s+/)[0]!);
+  }
+
+  /** The widest line of an output, in columns (no wide character here). */
+  function widest(text: string): number {
+    return Math.max(
+      ...plain(text)
+        .split("\n")
+        .map((line) => [...line].length),
+    );
+  }
+
+  it("names each task by the shortest name the command line accepts, under TASK", async () => {
+    sandbox = await treeSandbox(LONG);
+    const ids = collection(await sandbox.run("list", "--json")).tasks.map(
+      (task) => task.id,
+    );
+    expect(ids).toHaveLength(8);
+    const [heading, ...names] = firstColumn(
+      (await sandbox.run("list", "--ids", "short")).stdout,
+    );
+    // ID stands over whole ids only.
+    expect(heading).toBe("TASK");
+    expect(names).toEqual(ids.map((id) => SHORT[id]));
+    // What is shown can be typed: each name is the task of its row.
+    for (const [index, name] of names.entries()) {
+      const shown = await sandbox.run("show", name, "--json");
+      expect(shown.json<ShowJson>().id, name).toBe(ids[index]);
+    }
+
+    // `ready` and `mine` name their rows the same way, `=` or a space.
+    for (const argv of [
+      ["ready", "--ids=short"],
+      ["mine", "--ids", "short"],
+    ]) {
+      const [head, ...rows] = firstColumn((await sandbox.run(...argv)).stdout);
+      expect(head, argv[0]).toBe("TASK");
+      expect(rows.length, argv[0]).toBeGreaterThan(0);
+      for (const row of rows) {
+        expect(Object.values(SHORT), argv[0]).toContain(row);
+      }
+    }
+  });
+
+  it("keeps the alias of a listed project on a short name", async () => {
+    sandbox = await treeSandbox({ tasks: { "ops/a": {} } });
+    await sandbox.project("api", "../api", {
+      tasks: {
+        "webhooks/delivery/retry-log": {},
+        "webhooks/delivery/dead-letters": {},
+      },
+    });
+    const listed = await sandbox.run("list", "--ids", "short");
+    expect(firstColumn(listed.stdout)).toEqual([
+      "TASK",
+      "a",
+      "api:dead-letters",
+      "api:retry-log",
+    ]);
+    const shown = await sandbox.run("show", "api:retry-log", "--json");
+    expect(shown.json<ShowJson>().id).toBe("api:webhooks/delivery/retry-log");
+  });
+
+  it("is asked for, never taken from the width of the terminal", async () => {
+    sandbox = await treeSandbox(LONG);
+    for (const argv of FLAT) {
+      const what = argv.join(" ");
+      const piped = plain((await sandbox.run(...argv)).stdout);
+      const narrow = plain(
+        (await asTerminal({ stdout: 80 }, () => sandbox.run(...argv))).stdout,
+      );
+      // The same ids, whole, in a terminal of any width: the title alone
+      // gives way.
+      expect(firstColumn(narrow), what).toEqual(firstColumn(piped));
+      expect(firstColumn(narrow)[0], what).toBe("ID");
+      // Too wide for 80 columns even so: the rows are cut at the edge of
+      // the window, and the last line names what helps.
+      expect(widest(narrow), what).toBeLessThanOrEqual(80);
+      expect(narrow, what).toMatch(/…$/m);
+      expect(narrow.trimEnd().split("\n").at(-1), what).toBe(HINT);
+      expect(HINT.length).toBeLessThanOrEqual(80);
+
+      // Nothing is said where nothing is cut, or where the table fits.
+      expect(piped, what).not.toContain("--ids");
+      const wide = await asTerminal({ stdout: 160 }, () =>
+        sandbox.run(...argv),
+      );
+      expect(plain(wide.stdout), what).not.toContain("--ids");
+      expect(widest(wide.stdout), what).toBeLessThanOrEqual(160);
+
+      // A caller who chose a form is told nothing about the other.
+      const chosen = plain(
+        (
+          await asTerminal({ stdout: 80 }, () =>
+            sandbox.run(...argv, "--ids", "full"),
+          )
+        ).stdout,
+      );
+      expect(firstColumn(chosen), what).toEqual(firstColumn(piped));
+      expect(chosen, what).not.toContain("--ids");
+    }
+  });
+
+  it("fits every listing into 80 columns and wider with --ids short", async () => {
+    sandbox = await treeSandbox(LONG);
+    for (const width of [80, 100, 120, 160]) {
+      for (const argv of FLAT) {
+        const short = await asTerminal({ stdout: width }, () =>
+          sandbox.run(...argv, "--ids", "short"),
+        );
+        const what = `${argv[0]} at ${width}`;
+        expect(short.code, what).toBe(ExitCode.Success);
+        expect(widest(short.stdout), what).toBeLessThanOrEqual(width);
+        expect(plain(short.stdout), what).not.toContain("--ids");
+        // From 100 columns the ids fit whole, without the option.
+        if (width >= 100) {
+          const whole = await asTerminal({ stdout: width }, () =>
+            sandbox.run(...argv),
+          );
+          expect(widest(whole.stdout), what).toBeLessThanOrEqual(width);
+        }
+      }
+    }
+  });
+
+  it("says nothing when the short names would not make the table narrower", async () => {
+    const name =
+      "a-task-at-the-top-whose-own-name-is-as-long-as-a-line-of-a-terminal";
+    sandbox = await treeSandbox({ tasks: { [name]: {}, [`${name}-b`]: {} } });
+    const narrow = await asTerminal({ stdout: 80 }, () => sandbox.run("list"));
+    // Cut at the edge of the window, as no short name would spare it.
+    expect(widest(narrow.stdout)).toBeLessThanOrEqual(80);
+    expect(plain(narrow.stdout)).toMatch(/…$/m);
+    expect(plain(narrow.stdout)).not.toContain("--ids");
+  });
+
+  it("leaves the JSON as it is, refuses a form it does not know, and is no option of tree", async () => {
+    sandbox = await treeSandbox(LONG);
+    for (const argv of FLAT) {
+      const plainJson = collection(await sandbox.run(...argv, "--json"));
+      const shortJson = collection(
+        await sandbox.run(...argv, "--ids", "short", "--json"),
+      );
+      expect(shortJson, argv[0]).toEqual(plainJson);
+    }
+
+    const wrong = await sandbox.run("list", "--ids", "tiny", "--json");
+    expect(wrong.code).toBe(ExitCode.Usage);
+    expect(envelope(wrong).error).toMatchObject({
+      message: 'Invalid --ids "tiny": expected full or short.',
+      details: { ids: "tiny", allowed: ["full", "short"] },
+    });
+
+    // `tree` names tasks beneath the line of their group already.
+    const tree = await sandbox.run("tree", "--ids", "short", "--json");
+    expect(tree.code).toBe(ExitCode.Usage);
+    expect(envelope(tree).error.details).toEqual({ kind: "parser" });
+  });
+});
+
+describe("the tasks a line mentions", () => {
+  /**
+   * A held epic whose children block one another. Two of them end like a
+   * task elsewhere, and one of those is done: the command line judges a
+   * name against every live task, finished or not.
+   */
+  const MENTIONS: TreeSpec = {
+    tasks: {
+      "billing/rework": { assignee: "alice" },
+      "billing/rework/invoice-api": {
+        title: "Serve invoices over the public API",
+        depends_on: ["billing/rework/tax-rules", "billing/rework/pdf-export"],
+        finishes_after: ["billing/rework/test-suite"],
+      },
+      "billing/rework/tax-rules": {},
+      "billing/rework/pdf-export": {},
+      "billing/rework/test-suite": {},
+      "reports/pdf-export": {},
+      "legacy/tax-rules": { status: "DONE" },
+      "docs/quickstart": {
+        depends_on: ["billing/rework/invoice-api"],
+      },
+    },
+  };
+  const BLOCKERS = "blocked by rework/tax-rules, rework/pdf-export";
+
+  /** The line of `text` that names `name` first, colour stripped. */
+  function lineOf(text: string, name: string): string {
+    const line = plain(text)
+      .split("\n")
+      .find((candidate) => candidate.trim().startsWith(`${name} `));
+    expect(line, name).toBeDefined();
+    return line!;
+  }
+
+  it("names a holder and the blocking tasks by their shortest names in every overview", async () => {
+    sandbox = await treeSandbox(MENTIONS);
+    const list = (await sandbox.run("list")).stdout;
+    const api = lineOf(list, "billing/rework/invoice-api");
+    expect(api).toContain("held by rework");
+    expect(api).toContain(BLOCKERS);
+    expect(lineOf(list, "docs/quickstart")).toContain("blocked by invoice-api");
+    expect(plain(list)).not.toContain("held by billing/rework");
+
+    const tree = (await sandbox.run("tree")).stdout;
+    const nested = lineOf(tree, "invoice-api");
+    expect(nested).toContain("held by rework");
+    expect(nested).toContain(BLOCKERS);
+    // A join beneath its task is named the same way.
+    expect(plain(tree)).toContain("↳ after test-suite (not-done)");
+
+    // `--ids short` names the rows so too; the mentions do not depend on it.
+    const short = (await sandbox.run("list", "--ids", "short")).stdout;
+    expect(lineOf(short, "invoice-api")).toContain(BLOCKERS);
+
+    // Each name shown is one the command line takes for that very task.
+    for (const [name, id] of [
+      ["rework", "billing/rework"],
+      ["rework/tax-rules", "billing/rework/tax-rules"],
+      ["rework/pdf-export", "billing/rework/pdf-export"],
+      ["invoice-api", "billing/rework/invoice-api"],
+      ["test-suite", "billing/rework/test-suite"],
+    ]) {
+      const shown = await sandbox.run("show", name!, "--json");
+      expect(shown.json<ShowJson>().id, name).toBe(id);
+    }
+  });
+
+  it("names the other tasks of a card by their shortest names, the card's own task in full", async () => {
+    sandbox = await treeSandbox(MENTIONS);
+    for (const command of ["show", "resume"]) {
+      const card = plain((await sandbox.run(command, "invoice-api")).stdout);
+      const field = (label: string) =>
+        card
+          .split("\n")
+          .find((line) => line.startsWith(`  ${label} `))
+          ?.slice(label.length + 2)
+          .trim();
+      expect(card.split("\n")[0], command).toBe(
+        "Serve invoices over the public API  billing/rework/invoice-api",
+      );
+      expect(field("situation"), command).toBe(`held by rework · ${BLOCKERS}`);
+      expect(field("depends on"), command).toBe(
+        "rework/tax-rules, rework/pdf-export",
+      );
+      expect(field("finishes after"), command).toBe("test-suite");
+      expect(field("path"), command).toMatch(
+        /\/\.tasks\/billing\/rework\/invoice-api$/,
+      );
+      const blocked = card.split("\n");
+      const heading = blocked.indexOf("Blocked by");
+      expect(heading, command).toBeGreaterThan(0);
+      expect(
+        blocked
+          .slice(heading + 1, heading + 3)
+          .map((line) => line.trim().split(/ {2,}/)),
+        command,
+      ).toEqual([
+        ["rework/tax-rules", "not-done (TODO)"],
+        ["rework/pdf-export", "not-done (TODO)"],
+      ]);
+    }
+    const referenced = plain(
+      (await sandbox.run("show", "rework/tax-rules")).stdout,
+    );
+    expect(referenced).toMatch(/^ {2}referenced by +invoice-api$/m);
+  });
+
+  it("keeps whole a reference into a tree no alias names, though its path reads like an alias", async () => {
+    sandbox = await treeSandbox({
+      tasks: { "uses-check": { depends_on: ["api:internal/deep/check"] } },
+    });
+    // The stored reference leads to the tree at the path `api` of this
+    // project, which no alias names…
+    await writeTree(path.join(sandbox.dir, "api", ".tasks"), {
+      tasks: { "internal/deep/check": { title: "Check in the nested tree" } },
+    });
+    // …while the alias `api` names another project with the same id.
+    await sandbox.project("api", "../peer", {
+      tasks: { "internal/deep/check": { title: "Check in peer" } },
+    });
+    const whole = "api:internal/deep/check";
+    const card = plain((await sandbox.run("show", "uses-check")).stdout);
+    expect(card).toMatch(/^ {2}depends on +api:internal\/deep\/check$/m);
+    expect(card).toContain(`blocked by ${whole}`);
+    expect(card).not.toContain("api:check");
+    expect(lineOf((await sandbox.run("list")).stdout, "uses-check")).toContain(
+      `blocked by ${whole}`,
+    );
+    // The short name would have been the listed project's task.
+    const other = await sandbox.run("show", "api:check", "--json");
+    expect(other.json<ShowJson>().title).toBe("Check in peer");
+  });
+
+  it("keeps the alias of a listed project, and the JSON keeps every id whole", async () => {
+    sandbox = await treeSandbox({
+      tasks: {
+        "ops/a": { depends_on: ["../api:webhooks/delivery/retry-log"] },
+      },
+    });
+    await sandbox.project("api", "../api", {
+      tasks: {
+        "webhooks/delivery/retry-log": {},
+        "webhooks/delivery/dead-letters": {},
+      },
+    });
+    expect(lineOf((await sandbox.run("list")).stdout, "ops/a")).toContain(
+      "blocked by api:retry-log",
+    );
+    expect(plain((await sandbox.run("show", "ops/a")).stdout)).toMatch(
+      /^ {2}depends on +api:retry-log$/m,
+    );
+
+    sandbox = await treeSandbox(MENTIONS);
+    const listed = collection(await sandbox.run("list", "--json")).tasks;
+    const api = listed.find(
+      (task) => task.id === "billing/rework/invoice-api",
+    )!;
+    expect(api.held_by).toBe("billing/rework");
+    expect(api.blocked_by.map((blocked) => blocked.task)).toEqual([
+      "billing/rework/tax-rules",
+      "billing/rework/pdf-export",
+    ]);
+
+    // index.md is read in the repository, beside no command line: whole ids.
+    expect((await sandbox.run("reindex")).code).toBe(ExitCode.Success);
+    const index = await fs.readFile(
+      path.join(sandbox.tasksDir, "index.md"),
+      "utf8",
+    );
+    expect(index).toContain(
+      "Serve invoices over the public API · held by billing/rework",
+    );
+    expect(index).toContain(
+      "quickstart · blocked by billing/rework/invoice-api",
+    );
+  });
+});
+
+describe("an overview in a terminal", () => {
+  /** A task blocked by three, beside long titles: what gives way, in order. */
+  const BLOCKED: TreeSpec = {
+    tasks: {
+      "billing/statements/send-mail": {
+        title: "Send the monthly statements by email",
+        depends_on: [
+          "billing/statements/tax-ruleset",
+          "billing/statements/pdf-exporter",
+          "billing/statements/test-runner",
+        ],
+      },
+      "billing/statements/tax-ruleset": { title: "Apply the tax ruleset" },
+      "billing/statements/pdf-exporter": { title: "Export statements as PDF" },
+      "billing/statements/test-runner": { title: "Run the test runner" },
+    },
+  };
+
+  /** The row of `id` in `command`'s output at `width` columns, and its widest line. */
+  async function rowAt(
+    width: number,
+    id: string,
+    ...argv: string[]
+  ): Promise<{ row: string; widest: number }> {
+    const result = await asTerminal({ stdout: width }, () =>
+      sandbox.run(...argv),
+    );
+    const lines = plain(result.stdout).split("\n");
+    const row = lines.find((line) => line.trim().startsWith(`${id} `));
+    expect(row, `${id} at ${width}`).toBeDefined();
+    return {
+      row: row!,
+      widest: Math.max(...lines.map((line) => [...line].length)),
+    };
+  }
+
+  it("names fewer of the tasks a list holds before the title gives way, then counts them", async () => {
+    sandbox = await treeSandbox(BLOCKED);
+    const id = "billing/statements/send-mail";
+    const title = "Send the monthly statements by email";
+    const piped = plain((await sandbox.run("list")).stdout);
+    expect(piped).toContain(
+      "blocked by tax-ruleset, pdf-exporter, test-runner",
+    );
+    const natural = Math.max(
+      ...piped.split("\n").map((line) => [...line].length),
+    );
+    // The full list is 49 columns, two names and the count 47, one 33, the
+    // count alone 18.
+    for (const [narrower, list] of [
+      [0, "blocked by tax-ruleset, pdf-exporter, test-runner"],
+      [2, "blocked by tax-ruleset, pdf-exporter and 1 more"],
+      [16, "blocked by tax-ruleset and 2 more"],
+      [31, "blocked by 3 tasks"],
+    ] as const) {
+      const { row, widest } = await rowAt(natural - narrower, id, "list");
+      expect(widest, String(narrower)).toBeLessThanOrEqual(natural - narrower);
+      expect(row, String(narrower)).toContain(list);
+      // The title keeps every word while the list can still give.
+      expect(row, String(narrower)).toContain(title);
+    }
+    // Then the title gives way.
+    const { row } = await rowAt(natural - 40, id, "list");
+    expect(row).toContain("blocked by 3 tasks");
+    expect(row).toMatch(/ {2}Send the monthly \S.*…$/);
+    expect(row).not.toContain(title);
+  });
+
+  it("cuts one long situation before it costs every row its title", async () => {
+    const event = "threat-model-sign-off-by-the-security-and-platform-teams";
+    const situation = `pending ${event} (bob)`;
+    const title = "Treat an empty search query like a query for any item";
+    sandbox = await treeSandbox({
+      events: { [event]: "the two teams sign the threat model off" },
+      tasks: {
+        "security/review-gate": {
+          title: "Accept the reviewed value",
+          waits: { for: event, by: "bob" },
+        },
+        "search/empty-query": { title },
+        "search/language-filter": {
+          title: "Filter search results by language explicitly",
+        },
+      },
+    });
+    const piped = plain((await sandbox.run("list")).stdout);
+    expect(piped).toContain(situation);
+    const natural = Math.max(
+      ...piped.split("\n").map((line) => [...line].length),
+    );
+
+    // The situation is the widest: it alone gives way, and every title
+    // stays whole.
+    const wait = await rowAt(natural - 16, "security/review-gate", "list");
+    expect(wait.widest).toBeLessThanOrEqual(natural - 16);
+    expect(wait.row).toContain(situation.slice(0, 50));
+    expect(wait.row).not.toContain(situation);
+    const whole = await rowAt(natural - 16, "search/empty-query", "list");
+    expect(whole.row).toContain(title);
+
+    // Narrower, the two give way in turn, neither to its floor yet.
+    const tight = await rowAt(natural - 40, "security/review-gate", "list");
+    expect(tight.widest).toBeLessThanOrEqual(natural - 40);
+    expect(tight.row).toContain(situation.slice(0, 39));
+    const cut = await rowAt(natural - 40, "search/empty-query", "list");
+    expect(cut.row).toContain(title.slice(0, 30));
+    expect(cut.row).not.toContain(title);
+  });
+
+  it("measures a tab in a join's line as the cells' tabs are, so the line stays inside the window", async () => {
+    sandbox = await treeSandbox({
+      tasks: { release: { finishes_after: ["deep\tname:other"] } },
+    });
+    /** Columns a line takes, a tab reaching the next stop of eight. */
+    const columns = (line: string) =>
+      [...line].reduce(
+        (at, char) => (char === "\t" ? at + 8 - (at % 8) : at + 1),
+        0,
+      );
+    for (const width of [25, 30, 40]) {
+      const shown = await asTerminal({ stdout: width }, () =>
+        sandbox.run("tree"),
+      );
+      const lines = plain(shown.stdout).split("\n");
+      const table = lines.slice(0, lines.indexOf(""));
+      expect(
+        table.some((line) => line.includes("↳ after")),
+        String(width),
+      ).toBe(true);
+      for (const line of table) {
+        expect(columns(line), `${width}: ${line}`).toBeLessThanOrEqual(width);
+      }
+    }
+    // Piped, the line is printed as it is.
+    expect((await sandbox.run("tree")).stdout).toContain("deep\tname:other");
+  });
+
+  it("leaves no gap after a list that names fewer tasks than its column could hold", async () => {
+    sandbox = await treeSandbox({
+      tasks: {
+        x: {
+          title: "Wait for both",
+          depends_on: [
+            "long-blocker-name-number-one",
+            "long-blocker-name-number-two",
+          ],
+        },
+        "long-blocker-name-number-one": { title: "One" },
+        "long-blocker-name-number-two": { title: "Two" },
+      },
+    });
+    const piped = plain((await sandbox.run("list")).stdout);
+    const natural = Math.max(
+      ...piped.split("\n").map((line) => [...line].length),
+    );
+    // Five columns narrower the full list (69) no longer fits; the next
+    // form that does is one name and the count (50), well inside the 64
+    // the column was given: the column closes up behind it.
+    const { row } = await rowAt(natural - 5, "x", "list");
+    expect(row).toMatch(
+      /^x +blocked by long-blocker-name-number-one and 1 more {2}\S/,
+    );
+  });
+
+  it("lets the situation give way before the title when the two are as wide", async () => {
+    const event = "e".repeat(36);
+    const situation = `pending ${event} (bob)`;
+    const title = "t".repeat(situation.length);
+    sandbox = await treeSandbox({
+      events: { [event]: null },
+      tasks: { waits: { title, waits: { for: event, by: "bob" } } },
+    });
+    expect(situation.length).toBe(50);
+    const piped = plain((await sandbox.run("list")).stdout);
+    const natural = Math.max(
+      ...piped.split("\n").map((line) => [...line].length),
+    );
+    const { row } = await rowAt(natural - 1, "waits", "list");
+    expect(row).toContain(`${situation.slice(0, 48)}…  `);
+    expect(row.endsWith(title)).toBe(true);
+  });
+
+  it("never names fewer tasks at the cost of a reason that waiting cannot help", async () => {
+    sandbox = await treeSandbox({
+      tasks: {
+        rotate: {
+          title: "Rotate the signing keys",
+          depends_on: [
+            "a-long-blocker-name",
+            "old-exporter",
+            "gone",
+            "b-long-blocker-name",
+          ],
+        },
+        "a-long-blocker-name": {},
+        "b-long-blocker-name": {},
+        "old-exporter": { status: "CANCELLED" },
+      },
+    });
+    const full =
+      "blocked by a-long-blocker-name, old-exporter (cancelled), gone (missing), b-long-blocker-name";
+    const piped = plain((await sandbox.run("list")).stdout);
+    expect(piped).toContain(full);
+    const natural = Math.max(
+      ...piped.split("\n").map((line) => [...line].length),
+    );
+    const seen: string[] = [];
+    for (let narrower = 0; narrower <= 70; narrower += 1) {
+      const { row } = await rowAt(natural - narrower, "rotate", "list");
+      // Only the edge of the window may take a reason away.
+      if (row.endsWith("…")) break;
+      const situation = row.slice("rotate".length).trim().split(/ {2,}/)[0]!;
+      if (!seen.includes(situation)) seen.push(situation);
+      expect(situation, String(narrower)).toContain("cancelled");
+      expect(situation, String(narrower)).toContain("missing");
+    }
+    // In stored order whole; shortened, the tasks with a reason first.
+    expect(seen).toEqual([
+      full,
+      "blocked by old-exporter (cancelled), gone (missing), a-long-blocker-name and 1 more",
+      "blocked by old-exporter (cancelled), gone (missing) and 2 more",
+      "blocked by 4 tasks, 1 cancelled, 1 missing",
+    ]);
+  });
+
+  it("cuts a row at the edge of the window when nothing else gives way, so no line wraps", async () => {
+    sandbox = await treeSandbox(BLOCKED);
+    for (const argv of [["list"], ["tree"], ["ready"]]) {
+      for (const width of [80, 60, 40]) {
+        const result = await asTerminal({ stdout: width }, () =>
+          sandbox.run(...argv),
+        );
+        // The table: what follows its blank line is the footer.
+        const lines = plain(result.stdout).split("\n");
+        const table = lines.slice(0, lines.indexOf(""));
+        const what = `${argv[0]} at ${width}`;
+        expect(table.length, what).toBeGreaterThan(1);
+        for (const line of table) {
+          expect([...line].length, what).toBeLessThanOrEqual(width);
+        }
+      }
+    }
+    // The id comes first and stays whole while it fits.
+    const { row } = await rowAt(40, "billing/statements/send-mail", "list");
+    expect(row).toMatch(/^billing\/statements\/send-mail +\S*…$/);
+    // Piped, nothing is cut.
+    const piped = plain((await sandbox.run("list")).stdout);
+    expect(piped).toContain("Send the monthly statements by email");
+    expect(piped).not.toContain("…");
   });
 });
 
@@ -2166,5 +4058,229 @@ describe("command groups", () => {
         details: { command: group, subcommands: expect.any(Array) },
       });
     }
+  });
+});
+
+describe("--fields", () => {
+  const FIELDS_TREE: TreeSpec = {
+    tasks: {
+      a: { status: "PAUSED", state: true, assignee: "tester" },
+      epic: {},
+      "epic/part": {},
+      free: {},
+    },
+  };
+
+  it("trims each row of a collection to the named keys, in that order", async () => {
+    sandbox = await treeSandbox(FIELDS_TREE);
+    const result = await sandbox.run(
+      "list",
+      "--json",
+      "--fields",
+      "situation,id",
+    );
+    expect(result.code).toBe(ExitCode.Success);
+    const json = result.json<CollectionJson<Record<string, unknown>>>();
+    expect(Object.keys(json)).toEqual([
+      "scope",
+      "projects",
+      "count",
+      "tasks",
+      "malformed",
+      "unavailable",
+    ]);
+    expect(json.count).toBe(4);
+    for (const row of json.tasks) {
+      expect(Object.keys(row)).toEqual(["situation", "id"]);
+    }
+    const none = collection(
+      await sandbox.run("list", "--done", "--json", "--fields", "id"),
+    );
+    expect(none).toMatchObject({ count: 0, tasks: [] });
+  });
+
+  it("trims a task object, the extras of show and resume included", async () => {
+    sandbox = await treeSandbox(FIELDS_TREE);
+    const shown = await sandbox.run(
+      "show",
+      "a",
+      "--json",
+      "--fields",
+      "id,body,yours",
+    );
+    expect(shown.json<Record<string, unknown>>()).toEqual({
+      id: "a",
+      body: expect.any(String),
+      yours: "inbox",
+    });
+    const resumed = await sandbox.run(
+      "resume",
+      "a",
+      "--json",
+      "--fields",
+      "state,id",
+    );
+    expect(Object.keys(resumed.json<Record<string, unknown>>())).toEqual([
+      "state",
+      "id",
+    ]);
+    // The task objects under child_tasks answer to the same list.
+    const parent = await sandbox.run(
+      "resume",
+      "epic",
+      "--json",
+      "--fields",
+      "id,child_tasks",
+    );
+    expect(parent.json<{ child_tasks: object[] }>().child_tasks).toEqual([
+      { id: "epic/part" },
+    ]);
+  });
+
+  it("trims what a write answers with, leaving out an extra this run has not got", async () => {
+    sandbox = await treeSandbox(FIELDS_TREE);
+    const claimed = await sandbox.session("s1")(
+      "claim",
+      "free",
+      "--json",
+      "--fields",
+      "id,status,yours,cascaded",
+    );
+    expect(claimed.code).toBe(ExitCode.Success);
+    expect(claimed.json<Record<string, unknown>>()).toEqual({
+      id: "free",
+      status: "IN_PROGRESS",
+      yours: "this-session",
+    });
+    const created = await sandbox.run(
+      "new",
+      "fresh",
+      "A fresh task",
+      "--json",
+      "--fields",
+      "id,situation",
+    );
+    expect(created.json<Record<string, unknown>>()).toEqual({
+      id: "fresh",
+      situation: "ready",
+    });
+  });
+
+  it("refuses a key no document has before anything is written, an empty list, and --fields without --json", async () => {
+    sandbox = await treeSandbox(FIELDS_TREE);
+    const unknown = await sandbox.session("s1")(
+      "claim",
+      "free",
+      "--json",
+      "--fields",
+      "id,nope",
+    );
+    expect(unknown.code).toBe(ExitCode.Usage);
+    expect(envelope(unknown).error.details).toMatchObject({ field: "nope" });
+    expect(
+      collection(await sandbox.run("list", "--working", "--json")).count,
+    ).toBe(0);
+    expect((await sandbox.run("ready", "--json", "--fields", " , ")).code).toBe(
+      ExitCode.Usage,
+    );
+    const human = await sandbox.run("ready", "--fields", "id");
+    expect(human.code).toBe(ExitCode.Usage);
+    expect(human.stderr).toContain("--json");
+    // A command whose document is no task object does not take the flag.
+    expect((await sandbox.run("actors", "--json", "--fields", "id")).code).toBe(
+      ExitCode.Usage,
+    );
+  });
+});
+
+describe("custom fields", () => {
+  const CUSTOM = {
+    review_ticket: "QA-417",
+    estimate_days: 3,
+    tags: ["api", "auth"],
+  };
+  const TREE: TreeSpec = {
+    tasks: { ticketed: { extra: CUSTOM }, plain: {} },
+  };
+
+  it("carries the project's own frontmatter keys as custom_fields, absent when there are none", async () => {
+    sandbox = await treeSandbox(TREE);
+    const shown = (
+      await sandbox.run("show", "ticketed", "--json")
+    ).json<ShowJson>();
+    expect(shown.custom_fields).toEqual(CUSTOM);
+    expect(Object.keys(shown.custom_fields ?? {})).toEqual([
+      "review_ticket",
+      "estimate_days",
+      "tags",
+    ]);
+    const keys = Object.keys(shown);
+    expect(keys.indexOf("custom_fields")).toBe(keys.indexOf("updated") + 1);
+    const bare = (
+      await sandbox.run("show", "plain", "--json")
+    ).json<ShowJson>();
+    expect("custom_fields" in bare).toBe(false);
+
+    // Rows of a collection, through --fields: the key only where the file has keys.
+    const listed = (
+      await sandbox.run("list", "--json", "--fields", "id,custom_fields")
+    ).json<CollectionJson<Record<string, unknown>>>();
+    expect(
+      [...listed.tasks].sort((a, b) =>
+        String(a.id).localeCompare(String(b.id)),
+      ),
+    ).toEqual([{ id: "plain" }, { id: "ticketed", custom_fields: CUSTOM }]);
+
+    // A transition keeps them in the file and returns them.
+    const assigned = (
+      await sandbox.run("assign", "ticketed", "alice", "--json")
+    ).json<ShowJson>();
+    expect(assigned.custom_fields).toEqual(CUSTOM);
+    expect(
+      (await sandbox.run("show", "ticketed", "--json")).json<ShowJson>()
+        .custom_fields,
+    ).toEqual(CUSTOM);
+  });
+
+  it("prints them with the fields in show and resume, as the file spells them", async () => {
+    sandbox = await treeSandbox(TREE);
+    const shown = plain((await sandbox.run("show", "ticketed")).stdout);
+    // A block of their own after the fields, so a key named like a field is
+    // never taken for one.
+    expect(shown).toMatch(
+      /\n {2}custom fields\n {4}review_ticket +QA-417\n {4}estimate_days +3\n {4}tags +\[api, auth\]\n/,
+    );
+    expect(shown.indexOf("custom fields")).toBeGreaterThan(
+      shown.indexOf("  path "),
+    );
+    const resumed = plain((await sandbox.run("resume", "ticketed")).stdout);
+    expect(resumed).toMatch(/\n {2}custom fields\n {4}review_ticket +QA-417\n/);
+    expect(resumed).toMatch(/ {4}tags +\[api, auth\]\n/);
+    expect(plain((await sandbox.run("show", "plain")).stdout)).not.toContain(
+      "review_ticket",
+    );
+  });
+
+  it("spells a number JSON cannot carry as YAML does", async () => {
+    sandbox = await treeSandbox({ tasks: { metered: {} } });
+    const file = ".tasks/metered/task.md";
+    await sandbox.write(
+      file,
+      (await sandbox.read(file)).replace(
+        "\n---\n\n",
+        "\nquota: .inf\nmeasurement: .nan\nsamples: [null, -.inf]\n---\n\n",
+      ),
+    );
+    const shown = (
+      await sandbox.run("show", "metered", "--json")
+    ).json<ShowJson>();
+    expect(shown.custom_fields).toEqual({
+      quota: ".inf",
+      measurement: ".nan",
+      samples: [null, "-.inf"],
+    });
+    const text = plain((await sandbox.run("show", "metered")).stdout);
+    expect(text).toMatch(/quota +\.inf\n/);
+    expect(text).toMatch(/samples +\[null, -\.inf\]\n/);
   });
 });

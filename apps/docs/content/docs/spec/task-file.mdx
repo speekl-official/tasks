@@ -53,12 +53,13 @@ into date objects.
 | `priority` | `urgent` \| `high` \| `normal` \| `low` | default `normal` | How the task ranks in `ready` against others; see [Priority](/docs/spec/lifecycle#priority). |
 | `depends_on` | reference[] | default `[]` | Start-gate references. |
 | `finishes_after` | reference[] | default `[]` | Finish-gate references beyond the task's own children: the task is done only after they are resolved; `cancel` does not wait for them. |
-| `assignee` | string \| null | default `null` | The actor the task waits on: must act next, alone may transition it while unclaimed. Independent of status. |
+| `assignee` | string \| null | default `null` | The actor the task waits on: must act next. While the task is unclaimed, only the assignee, the assignee of an ancestor or an owner of the tree may transition it ([Authorization](/docs/spec/lifecycle#authorization)). Independent of status. |
 | `claimed_by` | string \| null | default `null` | The actor working on the task right now. |
 | `claimed_at` | timestamp \| null | default `null` | When that claim was taken. |
 | `claimed_session` | string \| null | default `null` | The session token of the claimant, when known. |
 | `created` | timestamp | yes | Creation time; never modified. |
 | `updated` | timestamp | yes | Time of the last mutation of the frontmatter by an implementation. |
+| `waits` | mapping | no | In a tree that declares `events` only ([Configuration](/docs/spec/configuration#events)): what the task waits for outside the tree. `for` is the event; `by`, OPTIONAL, the actor expected to make it happen; `since`, a timestamp, when the wait was set. Absent when the task waits for nothing. See [Waits](/docs/spec/lifecycle#waits). |
 
 Constraints:
 
@@ -68,6 +69,11 @@ Constraints:
   together by the transitions that enter and leave `IN_PROGRESS`.
 - `assignee` MAY be set in any status and is not cleared by transitions.
 - Timestamps are ISO 8601 UTC, second precision, `Z`-suffixed, serialized as quoted scalars.
+- `waits` is a field only in a tree whose configuration declares `events`. There a `waits` key that is
+  present, whatever it holds, MUST be a mapping with `for` (a name matching `^[a-z0-9][a-z0-9-]*$`), `since` (a timestamp) and,
+  optionally, `by` (an actor), and no other key; a value that is anything else — the key with
+  nothing after it, a string, a list — fails this constraint, and the manifest is malformed. In a tree that does not declare the key the name
+  is not a field: a manifest that carries it carries one more key of the project's own.
 - `claimed_by`, `assignee` and `claimed_session` are opaque strings matching the pattern under
   [Actors](/docs/spec/sessions#actors); implementations MUST NOT interpret them.
 
@@ -82,8 +88,13 @@ Constraints:
 
 Everything after the closing `---` is the body: freeform markdown owned by the author. An
 implementation MUST NOT rewrite, reformat or reorder it, except to normalize leading and trailing
-whitespace when writing the file, and to append a note under `## Notes` when asked to
-([`note`](/docs/spec/cli)).
+whitespace when writing the file, to append a note under `## Notes` when asked to
+([`note`](/docs/spec/cli)), and to replace it with the text a person edited through an explicit
+command ([`edit`](/docs/spec/cli)): the body opened in that person's editor, and what they saved
+written back. Such a command MUST refuse the write when the body changed while it was being
+edited, and when the task it was opened for is no longer at its id (moved or deleted, whatever
+task is there now), MUST NOT offer the frontmatter for editing — its fields change through their commands —
+and writes the file as any write does: `updated` is set and the frontmatter is in canonical form.
 
 An implementation that scaffolds a body SHOULD provide `## Description`, `## Acceptance criteria`
 and `## Notes`. The intended split, RECOMMENDED for authors and for agent skills:
@@ -93,22 +104,29 @@ and `## Notes`. The intended split, RECOMMENDED for authors and for agent skills
 - **Notes** — inputs received after the start: findings, links, external facts, the provenance of
   decisions ("2026-09-21, alice: keep the legacy route"). Progress never goes into Notes; it goes
   into `state.md` and the log. An implementation SHOULD offer a command that appends a note,
-  dated and attributed (`- 2026-09-21, alice: keep the legacy route`), as the one edit of the
-  body the tooling makes: an input for whoever works next is then one command away, like a log
-  message, and lands where the next reader looks rather than in the log.
+  dated and attributed (`- 2026-09-21, alice: keep the legacy route`), as the one text the
+  tooling itself adds to a body: an input for whoever works next is then one command away, like
+  a log message, and lands where the next reader looks rather than in the log.
 
 ## Serialization
 
 When an implementation writes a manifest, the frontmatter MUST be emitted in canonical form:
 
-1. The ten fields above, in that order, followed by any keys present on read but not defined
+1. The ten fields above, in that order; then `waits`, in a tree that defines it and on a task
+   that has a wait; followed by any keys present on read but not defined
    here, in the order read (an implementation MAY place a key YAML reads as an integer first,
    quoted) and with their values re-emitted unchanged. An implementation MUST NOT
-   interpret such keys and MUST NOT add any of its own.
-2. Lists as flow sequences: `[a, b]`, or `[]` when empty.
+   interpret such keys, and MUST NOT add, change or remove one except when a caller names that
+   key in an explicit command (`set`, `unset`: [Commands](/docs/spec/cli#commands)); such a
+   command writes a string value as rule 4 says, keeps a replaced key in its place and appends a
+   new one after the others. They are the project's own, and a task
+   object carries them as `custom_fields` ([Task object](/docs/spec/cli#task-object)).
+2. Lists as flow sequences: `[a, b]`, or `[]` when empty. The `waits` mapping likewise on one
+   line, as a flow mapping with its keys in the order `for`, `by`, `since` and without `by`
+   when the wait names nobody: `{for: landing, by: alice, since: "2026-11-25T23:48:15Z"}`.
 3. Timestamps always double-quoted; `null` for absent nullable values.
 4. Other scalars unquoted when they are unambiguous plain YAML, quoted otherwise.
-5. Comments are not preserved; the frontmatter block is machine-owned.
+5. Comments are not preserved; the block is rewritten whole on every write.
 
 The file is then `---`, newline, the frontmatter, newline, `---`, blank line, the body, one
 trailing newline. Repeated writes of unchanged state MUST produce identical bytes.
@@ -131,15 +149,19 @@ An implementation offering validation MUST detect at least:
 | A live task's path is also an archived task's path | error |
 | The same id is present twice (interrupted cross-filesystem move) | error |
 | `log.md` contains version-control conflict markers | error |
+| A frontmatter key outside `custom_fields`, when the configuration lists any ([Configuration](/docs/spec/configuration)) | error |
 | `PAUSED` without `state.md` | warning |
 | `TODO` with `state.md` | warning |
 | A gate reference can never be satisfied (missing, archived, cancelled, unresolvable, not checked out, unsupported version) | warning |
 | An `IN_PROGRESS` claim that is orphaned, or whose non-null session has no heartbeat file | warning |
-| A frontmatter key this specification does not define | warning |
+| A frontmatter key this specification does not define, when `custom_fields` lists none | warning |
 | A configured project is not checked out, leads to no tree, or is a v1 or unsupported-version tree | warning |
 | Two configured aliases lead to the same tree | warning |
 | A configured documentation location does not exist on this machine | warning |
-| An open task's `assignee` or `claimed_by` that the tree's `actors` does not list, when it lists any | warning |
+| The `rule` of a declared event does not exist on this machine | warning |
+| An open task waits for an event the configuration does not list | warning |
+| A wait on a task that is claimed or resolved, an archived one included | warning |
+| An open task's `assignee` or `claimed_by`, or the actor its wait names, that the tree's `actors` does not list, when it lists any | warning |
 | Resolved subtrees older than `archive_resolved_after_days` that an archive would take, when it is set | warning |
 | `index.md` is out of date | warning |
 

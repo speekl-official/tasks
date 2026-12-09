@@ -29,6 +29,7 @@ import { NO_CLAIM, cascadeTarget, claimsText } from "./transitions.js";
 import type { Tree } from "./tree.js";
 import {
   archivedTaskDir,
+  findTask,
   hasLiveTask,
   isGroup,
   isReservedPath,
@@ -154,9 +155,15 @@ export async function moveSubtree(
   const { load, path: typed } = await addressTree(context, sourceArg, "source");
   const destination = await destinationIn(context, load, destinationArg);
   const force = options.force === true;
+  // The source is resolved once, here, against the tree as it is read now;
+  // the lock looks it up by the path it resolved to, exactly.
+  const latest = context.projects.latest(load);
+  const source = resolveSource(latest.tree, typed, (id) =>
+    context.projects.qualifyArgument(latest, id),
+  ).id;
 
   const moved = await withMutation(context, load, (fresh) =>
-    relocate(context, fresh, typed, destination, force),
+    relocate(context, fresh, source, destination, force),
   );
 
   const rewritten = [...moved.rewritten];
@@ -260,13 +267,18 @@ interface Relocation {
 async function relocate(
   context: CommandContext,
   fresh: Fresh,
-  typed: string,
+  accepted: string,
   destination: string,
   force: boolean,
 ): Promise<Relocation> {
   const { tree, load, now } = fresh;
   const qualify: Qualify = (id) => context.projects.qualify(load, id);
-  const source = resolveSource(tree, typed, qualify);
+  const source = resolveSource(
+    tree,
+    accepted,
+    (id) => context.projects.qualifyArgument(load, id),
+    { exact: true },
+  );
   const subject: Subject = {
     from: qualify(source.id),
     to: qualify(destination),
@@ -436,14 +448,28 @@ async function relocate(
  * The source as typed: a live task by exact id, else a group by its exact
  * path (groups are never resolved by suffix), else a live task by the
  * suffix rule. A malformed manifest cannot be moved: its status, claim and
- * references cannot be read.
+ * references cannot be read. `exact` looks up a path the command resolved
+ * when it was accepted: under the lock the suffix rule is never applied
+ * again, so nothing at that path is not found.
  */
-function resolveSource(tree: Tree, typed: string, qualify: Qualify): Source {
+function resolveSource(
+  tree: Tree,
+  typed: string,
+  qualify: Qualify,
+  options: { exact?: boolean } = {},
+): Source {
   let id = typed;
   if (!hasLiveTask(tree, typed)) {
     if (isGroup(tree, typed)) return { id: typed, task: null };
+    if (options.exact === true && !tree.malformedById.has(typed)) {
+      // Archived since: the lookup says so, as it does for a task.
+      if (isReservedPath(tree, typed)) findTask(tree, typed, qualify);
+      throw TaskError.notFound(`No task or group "${qualify(typed)}".`, {
+        id: qualify(typed),
+      });
+    }
     try {
-      id = resolveTaskId(tree, typed);
+      id = resolveTaskId(tree, typed, { qualify });
     } catch (err) {
       if (
         isTaskError(err) &&

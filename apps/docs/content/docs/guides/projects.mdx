@@ -86,7 +86,8 @@ tasks dep add web:session-ui backend:claims-api
 ```
 
 Each write takes that tree's own lock. In the web repository the dependency is stored
-as `../backend:kernel/claims-api`, a path relative to its own root.
+as `../backend:kernel/claims-api`, a path relative to its own root, and `show` prints it
+as `backend:claims-api`, the shortest name the command line takes for it.
 
 </Step>
 
@@ -144,12 +145,12 @@ tasks log --since 1d    # yesterday across all of them
 ```
 
 ```txt
-TASK                       SITUATION                             PRIORITY   LABELS  TITLE
-public-api                 assigned alice                                           Launch the public API
-  ↳ after backend:kernel/claims-api (not-done)
+TASK                       SITUATION                      UPDATED  TITLE
+public-api                 assigned alice                 2d       Launch the public API
+  ↳ after backend:claims-api (not-done)
   ↳ after web:session-ui (not-done)
-backend:kernel/claims-api  ready                                                    Expose the claims API
-web:session-ui             blocked by backend:kernel/claims-api                     Show the active session
+backend:kernel/claims-api  ready                          5h       Expose the claims API
+web:session-ui             blocked by backend:claims-api  1d       Show the active session
 
 3 tasks · projects backend, web
 ```
@@ -158,6 +159,15 @@ A session rooted in the tracker can claim and work a product task by alias. Its 
 reaches every listed tree, so its claims there stay live, and `session-check` and
 `session-end` cover them too. `move` and `migrate` run from the tracker rewrite references
 in every listed tree, so that is where to run them.
+
+A task waits for the [outside events](/docs/concepts#waiting-for-something-outside-the-tree)
+of the tree it lives in: `tasks pause backend:kernel/claims-api --until landing --by alice`
+names an event of the backend's `config.yml`, and the tracker's overviews show the wait.
+Whether such an event has happened is asked of that tree, with its own check:
+`tasks -C ../backend events check`. `tasks events check` in the tracker reads the tracker's tree alone
+and runs no other repository's commands; the harness guide shows
+[a hook](/docs/guides/harness#adjusting-it) that reports a listed project's waits at
+session start.
 
 The agent's harness loads instructions from the working directory only. The tracker's
 own instructions should require reading each product repository's rules before editing

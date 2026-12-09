@@ -68,7 +68,7 @@ it, which cannot be reproduced from a laptop.
    ```
 
    Expect only `dist/`, `skill/`, `README.md`, `LICENSE`, `CHANGELOG.md`, and
-   `package.json` — eight files. Nothing from `src/`, `test/`, or `.turbo/`.
+   `package.json` — nine files. Nothing from `src/`, `test/`, or `.turbo/`.
 
 5. **Smoke-test the built CLI against a scratch directory**, so you exercise the
    real bin rather than the test sandbox.

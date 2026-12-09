@@ -114,8 +114,8 @@ export function resolveSession(
   return value === null ? null : assertSession(value, SESSION_ENV);
 }
 
-/** A git identity value, or `null` when git is absent, fails, or has none. */
-async function gitConfig(
+/** A git config value, or `null` when git is absent, fails, or has none. */
+export async function gitConfig(
   key: string,
   cwd: string,
   env: NodeJS.ProcessEnv,
@@ -133,6 +133,36 @@ async function gitConfig(
   } catch {
     // No git, no repository, or the key is unset: not a source here.
     return null;
+  }
+}
+
+/**
+ * Every value of a git config key that may hold several (`git config --add`),
+ * in git's order, each whole: read NUL-delimited, so a value that holds a
+ * line break stays one value (and fails any pattern a caller applies) rather
+ * than becoming two. None when git is absent, fails, or has none.
+ */
+export async function gitConfigValues(
+  key: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): Promise<string[]> {
+  try {
+    const { stdout } = await execFileAsync(
+      "git",
+      ["config", "--null", "--get-all", key],
+      {
+        cwd,
+        env,
+        encoding: "utf8",
+        timeout: GIT_TIMEOUT_MS,
+        windowsHide: true,
+      },
+    );
+    return stdout.split("\0").filter((value) => value !== "");
+  } catch {
+    // No git, no repository, or the key is unset.
+    return [];
   }
 }
 

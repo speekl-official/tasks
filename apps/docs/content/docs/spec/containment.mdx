@@ -22,16 +22,17 @@ or reopened past `BACKLOG`, and a parent cannot be deferred around work in fligh
 
 ## Hold
 
-A claimed or assigned task **holds** its subtree: while an ancestor is `IN_PROGRESS` or has an
-assignee, no task beneath it is ready, and `claim` on one MUST be refused as a conflict naming the
-ancestor. Whoever works or must decide on the ancestor comes first; a plan being written or
+A claimed, assigned or waiting task **holds** its subtree: while an ancestor is `IN_PROGRESS`,
+has an assignee or has a wait ([Waits](/docs/spec/lifecycle#waits)), no task beneath it is
+ready, and `claim` on one MUST be refused as a conflict naming the ancestor. Whoever works or
+must decide on the ancestor, or whatever it waits for, comes first; a plan being written or
 awaiting approval is not executed. The hold ends when the ancestor is neither claimed nor
-assigned: a `handoff` to the approver keeps it, the approver's `unassign` releases it, and an
+assigned nor waiting: a `handoff` to the approver keeps it, the approver's `unassign` releases it, and an
 `assign` back to the author keeps it until the author has reworked and handed off again. Claims
 already held beneath are unaffected. An explicit force overrides the hold; it is a judgment, not
-an invariant, so validation has nothing to check. An `assign` or `claim` on a task with open
-descendants SHOULD report, in its result, how many tasks it now holds, so that a hold is never
-taken by accident.
+an invariant, so validation has nothing to check. An `assign`, a `claim`, a `wait` or a `pause`
+that sets a wait, on a task with open descendants, SHOULD report in its result how many tasks
+it now holds, so that a hold is never taken by accident.
 
 <Callout type="info" title="Non-normative">
   The hold gives the approval flow its gate without a procedural child: the

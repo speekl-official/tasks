@@ -513,6 +513,187 @@ describe("delete", () => {
     }
   });
 
+  it("names --keep-children when tasks lie beneath, and what a cancel would reach", async () => {
+    const s = await box({
+      tasks: {
+        "g/open": {},
+        "g/later": { status: "BACKLOG" },
+        "g/closed": { status: "DONE" },
+      },
+    });
+    expect((await s.run("new", "g", "Typed the group")).code).toBe(0);
+
+    const refused = await s.run("delete", "g", "--json");
+    expect(refused.code).toBe(4);
+    const error = errorOf(refused);
+    expect(error.details).toEqual({
+      id: "g",
+      kind: "descendants",
+      descendants: ["g/closed", "g/later", "g/open"],
+      alternative: "archive",
+    });
+    expect(error.message).toContain("`tasks delete g --keep-children`");
+    // `cancel` is named only with the tasks its cascade would reach.
+    expect(error.message).toContain(
+      '`tasks cancel g -m "…"`, which cancels g/later, g/open with it',
+    );
+    expect(await s.exists(".tasks/g/task.md")).toBe(true);
+  });
+
+  it("with --keep-children removes the task alone and leaves a group with its tasks", async () => {
+    const s = await box({
+      tasks: {
+        "g/a": {},
+        "g/b": { status: "BACKLOG" },
+        "g/b/deep": { status: "BACKLOG" },
+      },
+      groups: ["g/screens"],
+    });
+    const before = {
+      a: await s.read(".tasks/g/a/task.md"),
+      b: await s.read(".tasks/g/b/task.md"),
+      deep: await s.read(".tasks/g/b/deep/task.md"),
+    };
+    expect((await s.run("new", "g", "Typed the group")).code).toBe(0);
+    expect((await s.loadTree()).byId.get("g/a")?.parent).toBe("g");
+    // The task's own design and plan, and a file the convention does not name.
+    await s.write(".tasks/g/design.md", "# Design\n");
+    await s.write(".tasks/g/plan.md", "# Plan\n");
+    await s.write(".tasks/g/notes.txt", "kept\n");
+
+    const result = await s.run("delete", "g", "--keep-children", "--json");
+    expect(result.code).toBe(0);
+    expect(result.json()).toEqual({
+      id: "g",
+      deleted: true,
+      kept: ["g/a", "g/b", "g/b/deep", "g/screens"],
+    });
+    expect(await s.exists(".tasks/g/task.md")).toBe(false);
+    expect(await s.exists(".tasks/g/log.md")).toBe(false);
+    // The reserved files went with the task: a task created here later
+    // would otherwise take them for its own.
+    expect(await s.exists(".tasks/g/design.md")).toBe(false);
+    expect(await s.exists(".tasks/g/plan.md")).toBe(false);
+    expect(await s.read(".tasks/g/notes.txt")).toBe("kept\n");
+    expect(await s.exists(".tasks/g/screens")).toBe(true);
+    expect({
+      a: await s.read(".tasks/g/a/task.md"),
+      b: await s.read(".tasks/g/b/task.md"),
+      deep: await s.read(".tasks/g/b/deep/task.md"),
+    }).toEqual(before);
+
+    const tree = await s.loadTree();
+    expect(tree.groups.has("g")).toBe(true);
+    expect(tree.byId.get("g/a")?.parent).toBeNull();
+    expect(tree.byId.get("g/b/deep")?.parent).toBe("g/b");
+    const validation = await s.run("validate", "--json");
+    expect(validation.code).toBe(0);
+    expect(validation.json()).toMatchObject({ ok: true, findings: [] });
+  });
+
+  it("says in words what --keep-children left", async () => {
+    const s = await box({ tasks: { "g/a": {}, "g/b": {} } });
+    expect((await s.run("new", "g", "Typed the group")).code).toBe(0);
+    const human = await s.run("delete", "g", "--keep-children");
+    expect(human.code).toBe(0);
+    expect(stripVTControlCharacters(human.stdout)).toBe(
+      "✓ delete g\n  g is a group again; left in place: g/a, g/b\n",
+    );
+  });
+
+  it("keeps every other condition under --keep-children", async () => {
+    const s = await box({
+      tasks: {
+        "st/c": {},
+        "ref/c": {},
+        user: { depends_on: ["ref"] },
+        "hist/c": {},
+      },
+    });
+    for (const id of ["st", "ref", "hist"]) {
+      expect((await s.run("new", id, "A parent")).code, id).toBe(0);
+    }
+    await s.write(".tasks/st/state.md", "## Next\n");
+    expect((await s.run("log", "hist", "Started looking")).code).toBe(0);
+
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["st", { kind: "present-state" }],
+      ["ref", { kind: "dependents", dependents: ["user"] }],
+      ["hist", { kind: "history", entries: 2 }],
+    ];
+    for (const [id, details] of cases) {
+      const result = await s.run("delete", id, "--keep-children", "--json");
+      expect(result.code, id).toBe(4);
+      expect(errorOf(result).details, id).toMatchObject({ id, ...details });
+      // The route by `cancel` names the task it would cancel.
+      expect(errorOf(result).message, id).toContain(
+        `which cancels ${id}/c with it unless they are moved out first`,
+      );
+      expect(await s.exists(`.tasks/${id}/task.md`), id).toBe(true);
+      expect(await s.exists(`.tasks/${id}/c/task.md`), id).toBe(true);
+    }
+  });
+
+  it("is authorized under --keep-children as without it", async () => {
+    const s = await box({ tasks: { "g/c": {} } });
+    expect(
+      (await s.run("new", "g", "A parent", "--assign", "alice")).code,
+    ).toBe(0);
+    const refused = await s.run("delete", "g", "--keep-children", "--json");
+    expect(refused.code).toBe(4);
+    expect(errorOf(refused).details).toMatchObject({
+      kind: "authorization",
+      assignee: "alice",
+    });
+    const forced = await s.run(
+      "delete",
+      "g",
+      "--keep-children",
+      "--force",
+      "--json",
+    );
+    expect(forced.json()).toEqual({ id: "g", deleted: true, kept: ["g/c"] });
+  });
+
+  it("with --keep-children and nothing beneath deletes as it always did", async () => {
+    const s = await box({});
+    expect((await s.run("new", "g/t", "Typo")).code).toBe(0);
+    const result = await s.run("delete", "g/t", "--keep-children", "--json");
+    expect(result.json()).toEqual({ id: "g/t", deleted: true, kept: [] });
+    expect(await s.exists(".tasks/g")).toBe(false);
+  });
+
+  it("with --keep-children on a leaf removes the task's own files and leaves every other one", async () => {
+    const s = await box({});
+    expect((await s.run("new", "p/x", "A leaf")).code).toBe(0);
+    await s.write(".tasks/p/x/design.md", "# Design\n");
+    await s.write(".tasks/p/x/worksheet.csv", "a,b\n");
+    await s.write(".tasks/p/x/Assets/img.png", "png\n");
+    const result = await s.run("delete", "p/x", "--keep-children", "--json");
+    expect(result.code).toBe(0);
+    expect(result.json()).toEqual({ id: "p/x", deleted: true, kept: [] });
+    expect(await s.exists(".tasks/p/x/task.md")).toBe(false);
+    expect(await s.exists(".tasks/p/x/log.md")).toBe(false);
+    expect(await s.exists(".tasks/p/x/design.md")).toBe(false);
+    expect(await s.read(".tasks/p/x/worksheet.csv")).toBe("a,b\n");
+    expect(await s.read(".tasks/p/x/Assets/img.png")).toBe("png\n");
+    const validation = await s.run("validate", "--json");
+    expect(validation.code).toBe(0);
+    expect(validation.json()).toMatchObject({ ok: true, findings: [] });
+  });
+
+  it("keeps a listed project's tasks by their qualified ids", async () => {
+    const s = await box({});
+    await s.project("api", "../api", { tasks: { "g/a": {} } });
+    expect((await s.run("new", "api:g", "Typed the group")).code).toBe(0);
+    const result = await s.run("delete", "api:g", "--keep-children", "--json");
+    expect(result.json()).toEqual({
+      id: "api:g",
+      deleted: true,
+      kept: ["api:g/a"],
+    });
+  });
+
   it("is authorized like a transition", async () => {
     const s = await box({ tasks: { a: { assignee: "alice" } } });
     const refused = await s.run("delete", "a", "--json");
@@ -595,6 +776,54 @@ describe("archive --resolved-before and --all-resolved", () => {
       archived: [expect.objectContaining({ id: "a" })],
       skipped: [],
     });
+  });
+
+  it("judges each root again inside its lock: by the threshold config.yml gives there, and by when the root is resolved then", async () => {
+    const days = (n: number): string =>
+      formatIso(new Date(Date.now() - n * 24 * 60 * 60 * 1000));
+    const s = await box({
+      tasks: {
+        // Tree order: the batch waits for the lock at `kept`, the first root.
+        kept: { status: "DONE", updated: days(20) },
+        old: { status: "DONE" },
+        reworked: { status: "DONE" },
+      },
+    });
+    await s.write(
+      ".tasks/config.yml",
+      "version: 2\narchive_resolved_after_days: 7\n",
+    );
+    // Queued behind the lock; meanwhile the threshold moves to 100 days and
+    // `reworked` is resolved anew.
+    const lock = ".tasks/.locks/tree.lock";
+    await s.write(
+      lock,
+      JSON.stringify({ pid: 999999, hostname: "elsewhere", timestamp: "t" }),
+    );
+    const running = s.session("s1")("archive", "--resolved-before", "--json");
+    while (!(await s.exists(".tasks/.locks/sessions/s1"))) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    await s.write(
+      ".tasks/config.yml",
+      "version: 2\narchive_resolved_after_days: 100\n",
+    );
+    const manifest = await s.read(".tasks/reworked/task.md");
+    const stamped = manifest.replace(/^updated: .*$/m, `updated: ${days(1)}`);
+    expect(stamped).not.toBe(manifest);
+    await s.write(".tasks/reworked/task.md", stamped);
+    await fs.rm(path.resolve(s.dir, lock));
+
+    const result = await running;
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.json<ResolvedArchiveJson>()).toMatchObject({
+      archived: [expect.objectContaining({ id: "old" })],
+      skipped: [],
+    });
+    expect(await s.exists(".tasks/kept/task.md")).toBe(true);
+    expect(await s.read(".tasks/reworked/task.md")).toBe(stamped);
+    expect(await s.exists(".tasks/old")).toBe(false);
   });
 
   it("refuses a task beside a batch option, no task without one, both options, and --force", async () => {

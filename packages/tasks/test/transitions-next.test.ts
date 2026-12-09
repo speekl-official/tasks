@@ -1,3 +1,4 @@
+import fs from "node:fs/promises";
 import path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -398,5 +399,95 @@ describe("transitions in a listed project", () => {
   it("refuse an unknown alias as usage", async () => {
     sandbox = await treeSandbox({ tasks: { a: {} } });
     expect((await sandbox.run("claim", "nope:a")).code).toBe(2);
+  });
+});
+
+describe("claim --next under a scope configured while it waits", () => {
+  /**
+   * Run `claim --next` while another process holds the lock of the tree at
+   * `holder` (relative to the local project root), call `change` once the
+   * command is known to be waiting for it, release it, and answer what the
+   * command answered.
+   */
+  async function queuedNext(
+    holder: string,
+    change: () => Promise<void>,
+    ...extra: string[]
+  ) {
+    const lock = path.join(sandbox.dir, holder, ".tasks/.locks/tree.lock");
+    await fs.mkdir(path.dirname(lock), { recursive: true });
+    await fs.writeFile(
+      lock,
+      JSON.stringify({ pid: 999999, hostname: "elsewhere", timestamp: "t" }),
+    );
+    const running = sandbox.session("s1")(
+      "claim",
+      "--next",
+      ...extra,
+      "--json",
+    );
+    // The session's heartbeat is written once the tree is open; the command
+    // then chooses its candidates and waits for the lock.
+    while (!(await sandbox.exists(".tasks/.locks/sessions/s1"))) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await change();
+    await fs.rm(lock);
+    return running;
+  }
+
+  async function configure(scope: string): Promise<void> {
+    const file = path.join(sandbox.tasksDir, "config.yml");
+    const text = await fs.readFile(file, "utf8");
+    const next = /^scope: .*$/m.test(text)
+      ? text.replace(/^scope: .*$/m, `scope: ${scope}`)
+      : `${text}scope: ${scope}\n`;
+    await fs.writeFile(file, next);
+  }
+
+  it("claims within the scope in force inside the lock, not the one it started under", async () => {
+    sandbox = await treeSandbox({
+      scope: "old",
+      tasks: { "old/x": {}, "new/y": {} },
+    });
+
+    const result = await queuedNext(".", () => configure("new"));
+
+    expect(result.code).toBe(0);
+    expect(result.json<TransitionJson>().id).toBe("new/y");
+    expect((await frontmatterOf(sandbox, "old/x")).status).toBe("TODO");
+    expect(await logTexts(sandbox, "old/x")).toEqual([]);
+  });
+
+  it("keeps to the local tree once a scope comes into force while a listed project's candidate waits", async () => {
+    sandbox = await treeSandbox({ tasks: { "here/a": { priority: "low" } } });
+    const backend = await sandbox.project("backend", "../backend", {
+      tasks: { x: { priority: "high" } },
+    });
+
+    const result = await queuedNext("../backend", () => configure("here"));
+
+    expect(result.code).toBe(0);
+    expect(result.json<TransitionJson>().id).toBe("here/a");
+    expect((await frontmatterOf(sandbox, "x", backend)).status).toBe("TODO");
+  });
+
+  it("leaves --scope as given: it is not configuration", async () => {
+    sandbox = await treeSandbox({
+      scope: "old",
+      tasks: { "old/x": {}, "new/y": {} },
+    });
+
+    const result = await queuedNext(
+      ".",
+      () => configure("new"),
+      "--scope",
+      "old",
+    );
+
+    expect(result.code).toBe(0);
+    expect(result.json<TransitionJson>().id).toBe("old/x");
+    expect((await frontmatterOf(sandbox, "new/y")).status).toBe("TODO");
   });
 });

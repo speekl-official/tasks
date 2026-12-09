@@ -67,11 +67,10 @@ Never hand-edit `packages/tasks/CHANGELOG.md` or a `version` field — Changeset
 - **The skill has two copies.** `packages/tasks/skill/` is the source that ships in the npm package;
   `.claude/skills/tasks/` is an installed copy in this repo. Edit the source. The installed copy
   refreshes via `tasks skill install --force`.
-- **This repo dogfoods its own tracker.** Work is tracked in `.tasks/`. Use the CLI: `tasks ready`,
-  `tasks claim <task>`, `tasks done <task> -m "<note>"`. `index.md` is committed; a mutation
-  regenerates it when it exists and `tasks reindex` creates it. The tree is still a v1 tree until
-  the maintainer runs `tasks migrate` once after the v2 merge; until then the v2 CLI refuses every
-  other command on it.
+- **This repo dogfoods its own tracker.** Work is tracked in `.tasks/`, a v2 tree. Use the CLI:
+  `tasks ready`, `tasks claim <task>`, `tasks done <task> -m "<note>"`; `tasks archive` moves
+  resolved tasks to `.tasks/.archive/`. `index.md` is committed; a mutation regenerates it when it
+  exists and `tasks reindex` creates it.
 - **Commit only when asked.** Otherwise leave the working tree with the changes in it, and never push.
 
 ## Commit messages

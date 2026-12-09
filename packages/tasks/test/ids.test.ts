@@ -21,6 +21,7 @@ import {
   qualifyId,
   resolveSuffix,
   safeParseReference,
+  slugOf,
   splitTaskArgument,
 } from "../src/core/ids.js";
 import type { TaskError } from "../src/errors.js";
@@ -80,6 +81,36 @@ describe("segments and paths", () => {
     const err = caught(() => assertTaskPath("Bad/Path", "destination"));
     expect(err.exitCode).toBe(2);
     expect(err.details).toEqual({ destination: "Bad/Path" });
+  });
+
+  it("states the rule for a path in words beside the pattern", () => {
+    expect(() => assertTaskPath("Ops/Payments", "path")).toThrow(
+      'Invalid path "Ops/Payments": a path is one or more names joined by "/", each of lower-case letters, digits and hyphens and starting with a letter or a digit (^[a-z0-9][a-z0-9-]*$).',
+    );
+  });
+
+  it("proposes a name from free text, and nothing where none can be made", () => {
+    expect(slugOf("Typed the group by mistake")).toBe(
+      "typed-the-group-by-mistake",
+    );
+    expect(slugOf("  Refund: the rounding (again)!  ")).toBe(
+      "refund-the-rounding-again",
+    );
+    expect(slugOf("3-D Secure fallback")).toBe("3-d-secure-fallback");
+    // Cut at a word once it is long enough to read, never mid-word.
+    expect(slugOf("Refund the rounding difference to the customer")).toBe(
+      "refund-the-rounding-difference",
+    );
+    expect(slugOf("antidisestablishmentarianism-and-more-of-it", 20)).toBe(
+      "antidisestablishment",
+    );
+    // A title in another script, or of punctuation alone, has no such name.
+    expect(slugOf("Возврат разницы")).toBeNull();
+    expect(slugOf("— … —")).toBeNull();
+    expect(slugOf("Возврат 3DS разницы")).toBe("3ds");
+    for (const text of ["Typed the group", "A b C", "x"]) {
+      expect(isSegment(slugOf(text)!)).toBe(true);
+    }
   });
 
   it("derives parent paths, names and depth", () => {
@@ -281,6 +312,43 @@ describe("unambiguous suffix resolution", () => {
     });
     expect(err.message).toContain("auth-rework/tests");
     expect(err.message).toContain("billing/tests");
+  });
+
+  it("names the ids that contain the text when nothing matches, a few at most", () => {
+    // A name typed in part resolves to nothing, and the answer shows the whole.
+    const partial = caught(() => resolveSuffix("token", ids));
+    expect(partial.exitCode).toBe(3);
+    expect(partial.details).toEqual({
+      argument: "token",
+      candidates: ["auth-rework/token-schema"],
+    });
+    expect(partial.message).toBe(
+      'No task matches "token". The id that contains it is auth-rework/token-schema. A task is named by its id in full, or by the last names of it, whole (b/c for a/b/c).',
+    );
+    // The middle of a path, or part of a name, is found the same way.
+    expect(
+      caught(() => resolveSuffix("ework/tests", ids)).details?.candidates,
+    ).toEqual(["auth-rework/tests"]);
+
+    const many = Array.from({ length: 8 }, (_, i) => `ops/refund-${i}`);
+    const crowded = caught(() =>
+      resolveSuffix("refund", many, {
+        argument: "api:refund",
+        qualify: (id) => `api:${id}`,
+      }),
+    );
+    expect(crowded.details).toEqual({
+      argument: "api:refund",
+      candidates: [0, 1, 2, 3, 4].map((i) => `api:ops/refund-${i}`),
+    });
+    expect(crowded.message).toContain(
+      "Ids that contain it: api:ops/refund-0, api:ops/refund-1, api:ops/refund-2, api:ops/refund-3, api:ops/refund-4, and 3 more.",
+    );
+
+    // Nothing contains it: the plain answer, and no candidates key.
+    const none = caught(() => resolveSuffix("zzz", ids));
+    expect(none.message).toBe('No task matches "zzz".');
+    expect(none.details).toEqual({ argument: "zzz" });
   });
 
   it("is not-found when nothing matches", () => {

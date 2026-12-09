@@ -19,8 +19,9 @@ current, and leave through `pause`, `handoff` or `done`.
 
 `tasks init` installs an [agent skill](https://agentskills.io) into
 `.claude/skills/tasks/`. It is what makes an agent reach for this CLI on its own rather
-than inventing a `TODO.md`: it carries the protocol on this page, the command table, the
-JSON contract, and what to do when something looks wrong.
+than inventing a `TODO.md`: it carries the protocol on this page, an index of the commands,
+the JSON contract, and what to do when something looks wrong; the full command table and
+the convention are its reference files, read on demand.
 
 ```sh
 tasks skill install [--force]
@@ -29,7 +30,9 @@ tasks skill install [--force]
 Add it to a project that predates it, or refresh it after upgrading the CLI, with the
 command above. An existing install is **left alone** unless `--force`, so local edits
 survive. Commit `.claude/skills/tasks/` so every agent working in the repository gets it;
-`tasks init --no-skill` scaffolds a tree without it.
+`tasks init --no-skill` scaffolds a tree without it. Claude Code loads skills from that
+directory; an agent that looks elsewhere is shown the skill by a link or by its instructions
+file, as [other agents](/docs/guides/harness#other-agents) describes.
 
 ## The session token
 
@@ -43,8 +46,8 @@ Subagents act under the same name and token as the agent that spawned them.
 - **With the harness hooks**, `TASKS_SESSION` and `TASKS_ACTOR` are exported for every
   shell command of the session, and the agent passes nothing.
 - **Without them**, the agent generates one token at the start of the session — a UUID
-  or `date +%s`, matching `^[A-Za-z0-9][A-Za-z0-9._@+-]*$` (an ISO timestamp's colons
-  fail it) — and runs every command as
+  (`uuidgen`), matching `^[A-Za-z0-9][A-Za-z0-9._@+-]*$`, and never a clock reading: two
+  sessions started in the same second would share `date +%s` — and runs every command as
   `TASKS_ACTOR=agent tasks … --session <token>`. Shell state often does not survive
   between an agent's tool calls, so the prefix and the flag are safer than an `export`.
   Without `TASKS_ACTOR` the agent acts under the repository's git identity, which is the
@@ -68,43 +71,87 @@ command; a `state` write counts.
 
 <Step>
 
-### Run `tasks mine`
+### Your tasks: `tasks mine`, once
+
+With the [harness hooks](/docs/guides/harness) this step is done before your first
+prompt: the SessionStart hook prints `mine`, trimmed to the keys the decision below reads
+and each task's last entry, headed `Your tasks`. Do not run it again for the tree, actor
+and session that produced it; a tree the person points you at with `-C` gets its own. A
+row without the `last_entry` key (`null` is one) comes from a hook older than this
+protocol: run the `mine` below once in its place (the hooks set your name and token, so
+without the prefix and `--session`). The document may carry `notices`: hooks or a skill an
+older `tasks` wrote, or a `tasks` older than the skill, each with the command that settles
+it. Tell the person what they say; the commands are theirs to run. Without the hooks, set
+your name and token as above, then run it yourself, the prefix only when `TASKS_ACTOR` is
+not set already:
 
 ```sh
-tasks mine --json
+TASKS_ACTOR=agent tasks mine --json --fields id,title,yours,situation,liveness,effective_priority,last_entry,waits --session <token>
 ```
 
 It lists your claims first — this session's, then older ones — and then the tasks merely
-assigned to you — your inbox — each with its last log entry, its last activity. What was left
-for you is in the task's files: `## Notes` of `task.md`, `design.md`, `state.md`; `resume`
-shows them.
+assigned to you — your inbox — each with its last log entry, its last activity, as
+`last_entry`: read the JSON, since for a person `mine` prints a plain table without it. What was
+left for you is in the task's files: `## Notes` of `task.md`, `design.md`, `state.md`;
+`resume` shows them.
 
-- **Continue** a task claimed by this session.
-- **Then the highest effective priority** among your orphaned claims (`liveness:
-  "orphaned"`, from an older session of yours) and your inbox; at equal priority finish
-  your orphan before starting inbox work, and a person's instruction — in the conversation
-  or under `## Notes` — names what comes first. **Take over** an orphan with an ordinary
+- **Continue** a task claimed by this session (`yours: "this-session"`).
+- **A row whose `yours` is `"expected"`** is a task whose wait names you: the step it waits
+  for is expected of you. Take it as the event's description and rule say, before new work.
+- **Then the highest effective priority** among your orphaned claims (`yours:
+  "orphaned"`, from an older session of yours) and your inbox (`yours: "inbox"`); at equal priority finish
+  your orphan before starting inbox work, and a person's instruction — in the conversation,
+  under `## Notes`, or in a candidate's last entry (an `assign -m`, a `note`) — names what
+  comes first: read the candidates' `last_entry` before choosing, and claim the task an
+  instruction names by id (`claim --next` takes the first ready task instead). An
+  instruction that reached you only in a transition's message (`assign -m`, `handoff -m`)
+  lives in the log alone, where the claim, or any later entry, displaces it: copy what the
+  work needs under `## Notes` with `tasks note` before the claim; a `note` is there
+  already. **Take over** an orphan with an ordinary
   `tasks claim <task>`, which records the takeover: one at a time, only what you will work
   on now; the others stay orphaned, which is no breakage.
-- A task held by another **live** session is not yours.
-- A claim of **unknown** liveness is reported to the person, never forced.
+- Your claim in another **live** session (`yours: "elsewhere"`) stays there.
+- A claim of **unknown** liveness (`elsewhere` as well, with `liveness: "unknown"`) is
+  reported to the person, never forced.
 - Another actor's orphaned claim is taken over only on the person's instruction.
+- **Then the waits whose event has happened.** After your claims and your inbox, read the
+  report of [`tasks events check`](/docs/reference/commands#tasks-events-check): it says which waiting
+  tasks' event has happened, with the evidence. With the harness hooks it is in your
+  context already, below the `mine` document, when the note above it names
+  `tasks events check --every 12h --brief` (or the age the hook is given): nothing there means
+  that nothing waits, and you do not run it again. Where the note says the hook's
+  configuration left the checks of events out, run `tasks events check` yourself before you act
+  on a task that is `pending` or whose `yours` is `expected`. Otherwise run that command
+  yourself. For each, act as the event's
+  description and rule say. When that finishes the task, finish it as any task: the
+  documentation, then `tasks done <task> -m "merged as abc123 (#12); docs: none needed"`.
+  When work remains, `tasks claim <task> -m "<the reason>"`. A check that failed concludes
+  nothing: tell the person. For an event without a check, the evidence is a person's word
+  or what you observed yourself.
 - **New work** comes last: `tasks claim --next`.
 
 </Step>
 
 <Step>
 
-### Run `tasks resume` and read in order
+### Run `tasks resume`, then read what it does not carry
 
 ```sh
 tasks resume <task>
 ```
 
-Read, in this order: `task.md`, `state.md`, `design.md`, `plan.md` — then, for each
-ancestor as far as needed, its `task.md`, `design.md` and `plan.md`. An epic's design and
-plan live on the epic. `resume` lists the ancestors outermost first, with the workspace
-files each one has.
+`resume` is the reading of `task.md` and `state.md`: it prints the definition, the gates
+and ownership, the ancestors outermost first with the workspace files each one has, the
+children with their status and situation, the documentation locations, `state.md` in full
+and the last log entry; under `--json` the same, as `body`, `state` and the full objects.
+Do not read those two files again: the project's own frontmatter keys, when it has any,
+are printed as a `custom fields` block after the fields and come as `custom_fields` in the
+JSON. Then read, in this order, `design.md` and `plan.md` where the workspace lists them —
+then, for each ancestor as far as needed, its `task.md`, `design.md` and `plan.md`. An
+epic's design and plan live on the epic. On entry read `resume` whole: `--fields` trims
+the children to the same keys, and a projection made for the task hides their names,
+holders and gates (`id`, `title`, `situation`, `status`, `assignee`, `claimed_by`,
+`held_by`, `depends_on`, `blocked_by`, `finishes_after`).
 
 **Do not read `log.md` on entry.** The present is fully described by the other files;
 the last entry — the last activity — is already in the `resume` output. If a person's text
@@ -134,8 +181,8 @@ reach for `--force` to win a claim.
 
 ### Leave unavailable projects to the person
 
-A listed project the commands cannot read — `not shown` on stderr, `unavailable` in the
-JSON: a v1 tree, a repository not checked out here — is a person's to migrate or check
+A listed project the commands cannot read — `not shown` in an overview's footer,
+`unavailable` in the JSON: a v1 tree, a repository not checked out here — is a person's to migrate or check
 out. Say so once in your report and go on.
 
 </Step>
@@ -144,13 +191,22 @@ out. Say so once in your report and go on.
 
 ## During work
 
-- **Never hand-edit frontmatter.** Every field has a command. The body below it is
-  yours; edit it with ordinary file tools.
+- **The convention's frontmatter fields change only through the CLI.** Every field has
+  a command. The body below the frontmatter is yours; edit it with ordinary file tools.
+- **Record a project's own facts with `tasks set`.** Where the project's instructions ask
+  for keys of its own (`custom_fields`) — the branch, the pull request — write them with
+  `tasks set <task> branch=<branch>` as soon as they are known, and remove one with
+  `tasks unset`. A hand edit of the frontmatter is left for a value `set` cannot express:
+  a list, a mapping, a number. `tasks list --all --where branch=<branch>` finds the task
+  a branch belongs to.
 - **Never move a task directory by hand.** Its id is its path; use `tasks move`, which
   rewrites the references.
 - **Write `state.md` through `tasks state`**, so the write is fenced like a transition: a
   session whose claim was taken over learns of it before it overwrites the new claimant's
-  file.
+  file. Keep it a short resume point — a screen, about twenty lines — naming results and
+  the commits that carry them, not the steps that produced them; what happened along the
+  way is `log.md`'s. Each write replaces it whole; a file that grows turn by turn is being
+  appended to.
 
   ```sh
   tasks state <task> < state.md
@@ -162,21 +218,45 @@ out. Say so once in your report and go on.
 - **A follow-up that is not part of the deliverable** becomes a separate `BACKLOG` task
   **outside** the parent (`tasks new <path> "<title>" --backlog`), linking to the
   context in its body.
-- **A step a person must take** — a review, an approval, a deploy — is a `handoff` to
+- **A step taken outside the tree is a wait, where the tree declares an event for it.**
+  A person's commit, merge or deploy, an answer given in chat, a third party's reply: when
+  [`events`](/docs/reference/configuration#events) lists an event that fits, pause into a
+  wait, `tasks pause <task> --until landing --by alice -m "Ready for commit"` (or
+  `tasks wait <task> <event>` on a task you are not working). The task reads
+  `pending landing (alice)`, leaves `ready`, and stays yours to write. When the person
+  comes back with more work, claim it with the reason, `tasks claim <task> -m "review
+  comments to address"`: a waiting task is claimed only with a message. When the event has
+  happened, act by the event's description: finish the task, or end the wait with
+  `tasks unwait <task> -m "<the evidence>"`. A wait ends only on evidence; never end one
+  because it is in the way.
+- **With no fitting event declared, a step a person must take** — a review, an approval,
+  a deploy — is a `handoff` to
   that person when it concerns this task, and a separate task assigned to them
   (`--assign`) only when other tasks must depend on it. `tasks actors` says who they
   are and how they are named; a refused name is corrected, never added to `config.yml`
   on your own.
 - **Children are parts of the deliverable, never phases.** No child for planning,
-  review or verification: the plan is `plan.md`, the review is a `handoff`.
+  review or verification: the plan is `plan.md`, the review is a `handoff` or a wait.
 - **A task with open children is never cancelled, deferred or archived on the agent's
   own initiative.** Such a decision comes as a person's instruction, quoted in the
   message.
 - **`--as` only on an explicit instruction** from that actor, given in the current
-  session, and the message quotes it. Never use `--as` to satisfy an assignee rule on
-  your own initiative.
+  session, and the message quotes it, **or under the standing delegation** of the
+  person you work for: their `git config tasks.actor` names them, and the key that
+  carries their name, `git config tasks.<person>.delegate`, lists yours. A delegation
+  covers that person and the work they asked of you; it never makes their tasks yours
+  to take and never replaces `--force`. Beyond these, never use `--as` to satisfy an
+  assignee rule on your own initiative.
+- **Report every write made with `--as`.** The reply that ends the turn lists each
+  one — the task, the command, what changed — so the person can review and undo it.
+  The log heads such an entry `<person> via <you>`. A write that leaves no entry of its
+  own — `state`, an `edit` of a body — you follow with one,
+  `tasks --as <person> log <task> "<text>"`: what it replaced, in substance, enough to
+  restore it in meaning if not word for word, and the instruction you acted on, quoted,
+  where there was one.
 - **The freshness rule:** every turn in which the work progressed ends with `state.md`
-  updated. The status stays `IN_PROGRESS` between turns.
+  updated — rewritten as the short resume point above, not extended by the turn's steps.
+  The status stays `IN_PROGRESS` between turns.
 
 ## Exit
 
@@ -187,7 +267,8 @@ out. Say so once in your report and go on.
   you expect to continue in this conversation — waiting for the person's answer included.
   The session ends with `pause`, `handoff` or `done`: the conversation closes, the harness
   stops you, or the task passes to someone. A task that cannot move without a person's
-  decision is a `handoff` to them, the question in the message and under `## Notes`. Not
+  decision is a `handoff` to them, or a wait where the tree declares the event, the question
+  in the message and under `## Notes`. Not
   sure you will be back? `pause`: your pause frees the task; an orphan is what to avoid.
 - **A deliberate end of work is `pause`, `handoff` or `done`, each with a message.** The
   message is the history line; the resume point is `state.md`. Never end a session deliberately
@@ -254,14 +335,17 @@ Every case maps to a stored status plus what overviews show:
 | being worked                                              | `IN_PROGRESS`                         | `working by agent · live`                     |
 | session ended deliberately, work unfinished               | `pause` → `PAUSED`                    | `ready · started`, first in `ready`           |
 | a person stops, meaning to come back                      | `pause` → `PAUSED` + assignee         | `waiting for alice`; her `unassign` or `handoff` releases it |
-| session ended without `pause`, or crashed                 | `IN_PROGRESS`                         | `working by agent · orphaned since T`; the next session takes over |
+| session ended without `pause`, or crashed                 | `IN_PROGRESS`                         | `working by agent · orphaned 3d`; the next session takes over |
 | started, waits for a task                                 | `pause` + `dep add` → `PAUSED`        | `blocked by X · started`                      |
+| a change ready, waits for a person's commit or merge      | `pause --until landing --by alice`    | `pending landing (alice)`; still yours to write |
+| waits for a third party's answer, started or not          | `wait partner-answer`                 | `pending partner-answer`                     |
 | started, needs a decision or review                       | `handoff alice` → `PAUSED`            | `waiting for alice`                           |
 | started, set aside                                        | `pause`, then `defer` → `BACKLOG`     | `parked`; `schedule` brings it back to `PAUSED` |
 | started, decided not to do                                | `cancel`                              | `cancelled`                                   |
 | finished, awaits confirmation                             | `handoff alice` → `PAUSED`            | `waiting for alice`; her `done` confirms it   |
 | an epic whose child is being worked                       | `TODO` or `PAUSED`                    | `open 2/5 · active`                           |
 | an epic whose plan awaits approval                        | `handoff alice` → `PAUSED`            | `waiting for alice`; children `held by` it    |
+| an epic whose plan awaits an approval given in chat       | `pause --until answer --by alice`     | `pending answer (alice)`; children `held by` it |
 
 ## When something looks wrong
 
@@ -271,8 +355,10 @@ Every case maps to a stored status plus what overviews show:
   takeover of your own stale session. Re-read with `tasks resume` and move on.
 - **Never `--force` on your own initiative.** It is for a person's explicit decision, and
   the log records every forced transition (a forced `state` write is not logged).
-- **Never hand-edit frontmatter, never `mv` a task directory.** Both bypass the checks
-  that keep the tree trustworthy.
+- **Never change the convention's frontmatter fields except through the CLI, never `mv`
+  a task directory.** Both bypass the checks that keep the tree trustworthy. A project's
+  own keys go through `tasks set` and `tasks unset` too, on the project's instructions; by
+  hand only where `set` cannot express the value.
 - If `tasks` is not on `PATH`, use `npx @speekl/tasks` in its place. Exit `3` with no
   `.tasks/` found means the project is not set up: **ask before running `tasks init`** —
   creating a tree is a project-level decision — and ask whom to list as actors:

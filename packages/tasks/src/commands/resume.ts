@@ -1,17 +1,25 @@
 import { Command } from "commander";
 
-import { deriveWithin, openContext, resolveTaskArgument } from "../context.js";
+import {
+  deriveWithin,
+  openContext,
+  resolveTaskArgument,
+  shortNamesIn,
+} from "../context.js";
 import type { DerivedTask } from "../core/derive.js";
 import { docsLocations } from "../core/docs.js";
+import { awaitedEvent } from "../core/events.js";
 import { ancestorsOf, childrenOf } from "../core/tree.js";
 import type {
+  AwaitedEventJson,
   DocsLocationJson,
   TaskWithDerivedJson,
   WorkspaceFilename,
 } from "../core/types.js";
 import { readState, workspaceFiles } from "../core/workspace.js";
 import type { ResumeAncestor } from "../output.js";
-import { emitJson, renderResume, writeOut } from "../output.js";
+import { emitTaskJson, renderResume, writeOut } from "../output.js";
+import { FIELDS_FLAG, FIELDS_HELP } from "./options.js";
 import { TASK_ARGUMENT_HELP } from "./show.js";
 
 /** What `resume --json` prints: the task object and its reading context. */
@@ -29,16 +37,22 @@ export interface ResumeJson extends TaskWithDerivedJson {
    * configured order, each with whether it is present on this machine.
    */
   docs: DocsLocationJson[];
+  /**
+   * The event the task waits for, as the tree declares it: present only on
+   * a task that has a wait.
+   */
+  event?: AwaitedEventJson;
   body: string;
 }
 
 export function resumeCommand(): Command {
   return new Command("resume")
     .description(
-      "everything the next session reads to continue a task: its ancestors, children, workspace files, state.md in full, the last log entry and where the project's documentation lives",
+      "everything the next session reads to continue a task: its definition, ancestors, children, workspace files, state.md in full, the last log entry and where the project's documentation lives",
     )
     .argument("<task>", TASK_ARGUMENT_HELP)
     .option("--json", "emit machine-readable JSON")
+    .option(FIELDS_FLAG, FIELDS_HELP)
     .action(async (arg: string, _options: unknown, command: Command) => {
       const context = await openContext(command);
       const { load, task } = await resolveTaskArgument(context, arg);
@@ -69,6 +83,8 @@ export function resumeCommand(): Command {
       const state = await readState(task.dir);
       const referenced_by = await context.gates.referencedBy(load, task.id);
       const docs = await docsLocations(load.tree);
+      const wait = task.frontmatter.waits;
+      const event = wait ? await awaitedEvent(load.tree, wait) : undefined;
 
       if (context.json) {
         const result: ResumeJson = {
@@ -80,19 +96,28 @@ export function resumeCommand(): Command {
           state,
           referenced_by,
           docs,
+          ...(event === undefined ? {} : { event }),
           body: task.body,
         };
-        emitJson(result);
+        emitTaskJson(context, result);
         return;
       }
       writeOut(
         renderResume(shown, {
+          body: task.body,
+          custom_fields: task.extra,
           ancestors,
           children,
           workspace,
           state,
           referenced_by,
           docs,
+          event,
+          actor: context.identity.actor,
+          shortNames: shortNamesIn(
+            context,
+            await context.projects.writableTrees(),
+          ),
         }),
       );
     });

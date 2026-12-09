@@ -1,3 +1,4 @@
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -27,12 +28,35 @@ export interface LockPayload {
   timestamp: string;
 }
 
+/**
+ * What a lock file holds: the payload a refusal names, and for a run that
+ * leaves no trace (a dry run) a mark saying so, which another such run
+ * reads to know whose lock it finds in a `.locks/` it made.
+ */
+interface LockFile extends LockPayload {
+  dry?: true;
+}
+
 export interface TreeLockOptions {
   /** How long to wait for a held lock; `0` refuses at once. */
   waitMs?: number;
   /** How often the held lock is touched; for tests. */
   refreshMs?: number;
+  /**
+   * Remove `.locks/` again when this call created it and it is empty once
+   * the lock is released: a dry run takes the lock as the real run does but
+   * leaves the tree as it found it.
+   */
+  leaveNoTrace?: boolean;
 }
+
+/**
+ * The signals that end this process and that it can catch. One that arrives
+ * while the lock is held removes the lock first (and a dry run's `.locks/`),
+ * then ends the process as it would have ended without the handler. A
+ * process killed outright leaves its lock to the stale-lock rule.
+ */
+const ENDING_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 
 export function treeLockPath(tasksDir: string): string {
   return path.join(tasksDir, LOCKS_DIRNAME, TREE_LOCK_FILENAME);
@@ -94,7 +118,7 @@ async function reclaimIfStale(file: string, payload: string): Promise<boolean> {
   }
 }
 
-async function readHolder(file: string): Promise<LockPayload | null> {
+async function readLock(file: string): Promise<LockFile | null> {
   try {
     const parsed = JSON.parse(await fs.readFile(file, "utf8")) as unknown;
     if (
@@ -104,12 +128,74 @@ async function readHolder(file: string): Promise<LockPayload | null> {
       "hostname" in parsed &&
       "timestamp" in parsed
     ) {
-      return parsed as LockPayload;
+      return parsed as LockFile;
     }
   } catch {
     // Gone, half-written or not ours: there is no holder to name.
   }
   return null;
+}
+
+/** The holder a refusal names: the payload, without the lock's own marks. */
+async function readHolder(file: string): Promise<LockPayload | null> {
+  const lock = await readLock(file);
+  return lock === null
+    ? null
+    : { pid: lock.pid, hostname: lock.hostname, timestamp: lock.timestamp };
+}
+
+/**
+ * How long a dry run that made `.locks/` waits for another dry run that
+ * took the lock behind it, before it leaves the directory where it is.
+ */
+const LEAVE_WAIT_MS = LOCK_WAIT_MS;
+
+/**
+ * Remove the `.locks/` a dry run made, once its lock is released. Only an
+ * empty directory goes: anything in it is someone else's. One thing in it
+ * is waited for: the lock of another run that leaves no trace, taken in
+ * the instant between this one's release and here. That run did not make
+ * the directory and will not remove it, so this one removes it after it.
+ * A real run's lock, a session's file or a kept check, and the directory
+ * stays: it is theirs now.
+ */
+async function leaveDir(dir: string, file: string): Promise<void> {
+  const deadline = Date.now() + LEAVE_WAIT_MS;
+  for (;;) {
+    try {
+      await fs.rmdir(dir);
+      return;
+    } catch (err) {
+      const code = errnoCode(err);
+      // Gone already, or not to be removed: nothing more to do here.
+      if (code !== "ENOTEMPTY" && code !== "EEXIST") return;
+    }
+    if (Date.now() >= deadline || !(await heldByDryRunAlone(dir, file))) {
+      return;
+    }
+    await sleep(5);
+  }
+}
+
+/**
+ * Whether `.locks/` holds nothing but the lock of a run that leaves no
+ * trace, or nothing any more. A lock that does not read yet is being
+ * written: it is looked at again.
+ */
+async function heldByDryRunAlone(dir: string, file: string): Promise<boolean> {
+  let names: string[];
+  try {
+    names = await fs.readdir(dir);
+  } catch {
+    return false;
+  }
+  const lock = path.basename(file);
+  // The guard of a reclaim stands beside the lock for an instant.
+  if (names.some((name) => name !== lock && name !== `${lock}.reclaim`)) {
+    return false;
+  }
+  const holder = await readLock(file);
+  return holder === null || holder.dry === true;
 }
 
 /** ` by process 123 on host since 2026-…`, or nothing for an unknown holder. */
@@ -133,6 +219,17 @@ async function release(file: string, payload: string): Promise<void> {
   try {
     if ((await fs.readFile(file, "utf8")) === payload) {
       await fs.rm(file, { force: true });
+    }
+  } catch {
+    // Already gone.
+  }
+}
+
+/** `release`, for a signal handler: it must be done before the handler ends. */
+function releaseSync(file: string, payload: string): void {
+  try {
+    if (fsSync.readFileSync(file, "utf8") === payload) {
+      fsSync.rmSync(file, { force: true });
     }
   } catch {
     // Already gone.
@@ -191,19 +288,61 @@ export async function withTreeLock<T>(
   options: TreeLockOptions = {},
 ): Promise<T> {
   const file = treeLockPath(tasksDir);
-  await fs.mkdir(path.dirname(file), { recursive: true });
+  const dir = path.dirname(file);
+  // Whether this call made `.locks/`, as `mkdir` reports it (the first
+  // directory it made, or nothing): on the first attempt, and again on a
+  // retry after another dry run removed the directory while this one waited.
+  let created = false;
+  const makeDir = async (): Promise<void> => {
+    if ((await fs.mkdir(dir, { recursive: true })) !== undefined) {
+      created = true;
+    }
+  };
+  // Only an empty directory goes: anything in it is someone else's.
+  const mine = () => options.leaveNoTrace === true && created;
+  await makeDir();
+  try {
+    return await holding(file, fn, options, makeDir, () => {
+      if (!mine()) return;
+      try {
+        fsSync.rmdirSync(dir);
+      } catch {
+        // Not empty, or gone.
+      }
+    });
+  } finally {
+    if (mine()) await leaveDir(dir, file);
+  }
+}
 
-  const payload: LockPayload = {
+async function holding<T>(
+  file: string,
+  fn: () => Promise<T>,
+  options: TreeLockOptions,
+  makeDir: () => Promise<void>,
+  leaveDirSync: () => void,
+): Promise<T> {
+  const payload: LockFile = {
     pid: process.pid,
     hostname: os.hostname(),
     timestamp: new Date().toISOString(),
+    ...(options.leaveNoTrace === true ? { dry: true as const } : {}),
   };
   const text = JSON.stringify(payload);
   const deadline = Date.now() + (options.waitMs ?? LOCK_WAIT_MS);
   let delay = 5;
 
   for (;;) {
-    if (await tryCreate(file, text)) break;
+    let took: boolean;
+    try {
+      took = await tryCreate(file, text);
+    } catch (err) {
+      // A dry run that created `.locks/` removed it again meanwhile.
+      if (errnoCode(err) !== "ENOENT") throw err;
+      await makeDir();
+      continue;
+    }
+    if (took) break;
     const age = await ageMs(file);
     // Released between our attempt and the stat: try again at once.
     if (age === null) continue;
@@ -221,9 +360,25 @@ export async function withTreeLock<T>(
   }
 
   const refresh = keepFresh(file, text, options.refreshMs ?? LOCK_REFRESH_MS);
+  const ignoreSignals = (): void => {
+    for (const signal of ENDING_SIGNALS) {
+      process.removeListener(signal, onSignal);
+    }
+  };
+  // Synchronous to the end: the process ends with the signal raised again,
+  // once no handler of this lock is left to catch it.
+  function onSignal(signal: NodeJS.Signals): void {
+    ignoreSignals();
+    refresh.stop();
+    releaseSync(file, text);
+    leaveDirSync();
+    process.kill(process.pid, signal);
+  }
+  for (const signal of ENDING_SIGNALS) process.on(signal, onSignal);
   try {
     return await fn();
   } finally {
+    ignoreSignals();
     refresh.stop();
     await release(file, text);
   }

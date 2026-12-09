@@ -126,9 +126,10 @@ paused, because returning half-done work to `TODO` would be a lie.
 
 **Claimed** and **assigned** are different facts. The claimant (`claimed_by`) is working
 on the task right now. The assignee is who must act on it next — a review, an approval, a
-deploy only one person can run — and who alone may transition it while nobody holds a
-claim. Authority flows down the tree: the assignee of an epic may also transition the
-assigned tasks beneath it.
+deploy only one person can run — and who may transition it while nobody holds a claim.
+Authority flows down the tree: the assignee of an epic may also transition the assigned
+tasks beneath it, and the tree's owners, when its configuration names any, may transition
+them all ([Authorization](/docs/spec/lifecycle#authorization)).
 
 ## Situations, not statuses
 
@@ -142,7 +143,8 @@ first row that holds.
 | `working`       | a claimant is recorded; shown with its liveness            |
 | `parked`        | `BACKLOG` with started work (a `state.md`) at or beneath it |
 | `backlog`       | `BACKLOG` without started work                             |
-| `held by X`     | an ancestor X is claimed or assigned                       |
+| `held by X`     | an ancestor X is claimed, assigned or waiting              |
+| `pending E (X)` | a wait for the outside event E, with the actor X it names |
 | `waiting for X` | `PAUSED` with an assignee                                  |
 | `assigned X`    | an assignee, not `PAUSED`                                  |
 | `blocked by X`  | an unsatisfied `depends_on` reference                      |
@@ -150,27 +152,36 @@ first row that holds.
 | `open N/M`      | a parent with open children: `N` of `M` resolved           |
 | `ready`         | free and unblocked                                         |
 
-Overviews — `ready`, `mine`, `list`, `tree` — show the situation, then the effective
+Overviews — `ready`, `mine`, `list`, `tree` — show the situation, then the time since the
+task was last written as a compact age (`3h`, `2d`, `5w`), then the effective
 priority in a column of its own (blank for `normal`), then any other condition that holds
 as a secondary label: `started`, `blocked by A (cancelled)`, `active` for a parent with a
-task in progress beneath it, the claim's liveness, the assignee. They never show the
-stored status; `show`,
+task in progress beneath it, `2 waiting`, `1 blocked` and `3 pending` for what a parent's
+descendants wait on (a person, a dependency, an outside event), the claim's liveness (`live`, `orphaned 3d`), the wait where another situation
+comes first (`pending landing`), the assignee. In a terminal an
+overview fits the window without wrapping a line: a list of tasks names fewer and counts the
+rest first (`blocked by A and 2 more`), never leaving out a reason that waiting cannot help
+(`blocked by B (cancelled) and 1 more`), then the widest of the situation, the title and the
+labels is cut with an
+ellipsis; piped output is never cut.
+They never show the stored status; `show`,
 `resume`, the JSON `status` field and the file do. So an epic whose child is being
 worked reads `open 2/5 · active`, not `TODO`, and a task paused for review reads
 `waiting for alice`, not `PAUSED`.
 
 A task is **ready** for you when it is `TODO` or `PAUSED`, everything it depends on is
-`DONE`, it is assigned to nobody or to you, it has no open child, and no ancestor is
-claimed or assigned. `tasks ready` orders them by effective priority, then `PAUSED`
-before `TODO` — finishing beats starting — then oldest first. An empty answer is a
-successful query, not an error.
+`DONE`, it is assigned to nobody or to you, it waits for nothing outside the tree, it has
+no open child, and no ancestor is claimed, assigned or waiting. `tasks ready` orders them by effective priority, then `PAUSED`
+before `TODO` — finishing beats starting — then oldest first; `--priority high` keeps the
+urgent and high ones. An empty answer is a successful query, not an error.
 
 ## Priority
 
 `priority` is one of `urgent`, `high`, `normal` (the default) or `low`. A task's
 **effective priority** is the highest of its own and its ancestors': an urgent epic makes
 its parts urgent without a write to each of them; overviews show them as
-`urgent (inherited)` in the priority column, and `index.md` the same way. Nobody sets a
+`urgent` in the priority column, the level they are worked at, `show` gives a task's own level
+beside it, and `index.md` writes `urgent (inherited)`. Nobody sets a
 priority by default, so the queue runs on the
 started-first rule alone; a level set by a person is a deliberate jump of the queue.
 
@@ -212,11 +223,61 @@ Every open descendant of a `BACKLOG` task is `BACKLOG`: nothing beneath an unsch
 epic can be scheduled, claimed or reopened past it. A cascade that would reach a live or
 unknown claim is refused; one that reaches an orphaned claim supersedes it.
 
-A claimed or assigned task **holds** its subtree: while an epic is being planned, or its
-plan awaits approval, nothing beneath it is ready and `claim` on a child is refused. The
+A claimed, assigned or waiting task **holds** its subtree: while an epic is being planned,
+or its plan awaits approval, nothing beneath it is ready and `claim` on a child is refused. The
 planner claims the epic, writes `design.md` and `plan.md`, creates the children — held —
 and hands the epic to the approver; the approver's `unassign` releases them to whoever is
 free.
+
+## Waiting for something outside the tree
+
+Much of what a task waits for happens outside the tree: a person commits and merges the
+change, answers in chat, deploys; a partner replies. Handing the task to that person says
+"the next move is theirs", but it also locks the task for everyone else, and the agent that
+prepared the change can no longer answer a review comment on it.
+
+A **wait** says the first without the second. A tree declares the outside events its tasks
+may wait for in [`config.yml`](/docs/reference/configuration#events), each with its rule in
+plain words:
+
+```yaml
+events:
+  landing: alice commits and opens the pull request; over when it is merged into main
+  partner-answer: the partner owes a reply
+```
+
+```sh
+tasks pause refund-rounding --until landing --by alice -m "Ready for commit"
+tasks wait partner-feed partner-answer -m "asked on the 19th"
+```
+
+The task reads `pending landing (alice)`. It is in nobody's `ready`, it holds its subtree,
+and everyone who could write to it still can: a wait changes who is waited for, never who
+may write. The actor a wait names sees the task in their `tasks mine`: the step is on them. A
+parent shows how many of its parts wait this way (`3 pending`), so an overview of the top
+level does not hide them, and `tasks list --pending` lists them. A wait ends only when
+someone ends it, on evidence, and the log keeps the story:
+
+```sh
+tasks claim refund-rounding -m "review comments to address"   # work resumes
+tasks unwait partner-feed -m "answered on the 26th: the format is confirmed"
+tasks done refund-rounding -m "merged as abc123 (#12); docs: none needed"
+```
+
+An event may carry a **check**: a command of the project that tells whether it has
+happened. [`tasks events check`](/docs/reference/commands#tasks-events-check) runs the checks and reports
+which waiting tasks' event has happened, with the evidence each check gave; the
+[session-start hook](/docs/guides/harness) prints that report, so an agent sees it on
+entry:
+
+```txt
+payments/refund-rounding: landing happened: merged as abc123 (#12)
+2 waits still open
+```
+
+A check only reports. The CLI knows nothing of commits, pull requests or deploys, and never
+ends a wait or closes a task by itself: when an event counts as happened is the rule of
+each project, and whoever reads the report ends the wait, with the evidence.
 
 ## The resume point
 
@@ -236,7 +297,8 @@ The exit protocol is part of the contract, not advice:
   updated. The status stays `IN_PROGRESS` between turns.
 
 The log is history and is never read on entry; the task's last entry — its last activity —
-rides along in `show`, `resume` and `mine`. What one actor leaves for the next goes into the
+rides along in `show` and `resume`, and as `last_entry` in the JSON of every overview,
+`mine` first. What one actor leaves for the next goes into the
 task's files: an input under `## Notes` of `task.md` (`tasks note`), a decision into
 `design.md`, the resume point into `state.md`.
 

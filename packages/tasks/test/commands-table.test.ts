@@ -52,58 +52,109 @@ interface Entry {
 }
 
 const TRANSITION_ROW =
-  "schedule, defer, claim [--next [--scope <path>]], pause -m, release, done -m, cancel -m, reopen -m, handoff <actor> -m, assign <actor>, unassign, priority <level>";
+  "schedule [--dry-run], defer [--dry-run], claim [--next [--scope <path>]], pause -m [--until <event> [--by <actor>]], release, done -m, cancel -m [--dry-run], reopen -m, handoff <actor> -m, assign <actor>, unassign, priority <level>, wait <event> [--by <actor>], unwait -m";
 const DEP_ROW =
   "dep add|rm|list <task> [<ref>…] and after add|rm|list <task> [<ref>…]";
 const ARCHIVE_ROW =
   "archive <task> [--force], archive --resolved-before [<when>] | --all-resolved, restore <path>, purge <path>";
 const LOG_ROW =
-  'log <task> "<text>", log <task> [--archived], log --since <duration|timestamp> [--local] [--archived]';
+  'log <task> "<text>", log <task> [--since <when>] [--actor <actor>] [--archived] [--oneline], log --since <duration|timestamp> [--actor <actor>] [--scope <path>] [--local] [--archived] [--oneline]';
+const COMPLETION_ROW = "completion <zsh|bash|fish>";
 const OVERVIEW_ROW =
-  "list [--<situation>] [--active] [--depth <n> | --top], tree [--depth <n> | --top]";
+  "list [--<situation>] [--active] [--priority <level>] [--updated-before <when>] [--created-since <when>] [--sort created|updated] [--reverse] [--depth <n> | --top] [--ids full|short] [--where <key>[=<value>] …] [--event <name>], tree [--sort created|updated] [--reverse] [--depth <n> | --top]";
 
-/** A transition that requires a message, `--force` on all twelve. */
-function transition(name: string, args: string[], message: boolean): Entry {
+/**
+ * A transition that requires a message, `--force` on every one, `--dry-run`
+ * on the three that cascade, and the options of a wait where the row names
+ * them.
+ */
+function transition(
+  name: string,
+  args: string[],
+  message: boolean,
+  cascades = false,
+  own: string[] = [],
+): Entry {
   return {
     row: TRANSITION_ROW,
     path: [name],
     args,
-    options: [...(message ? ["-m, --message <text>"] : []), "--force"],
+    options: [
+      ...(message ? ["-m, --message <text>"] : []),
+      ...(cascades ? ["--dry-run"] : []),
+      ...own,
+      "--force",
+      "--fields <list>",
+    ],
   };
 }
 
 const TABLE: Entry[] = [
   { row: "init", path: ["init"], args: [], options: [] },
   {
-    row: "new <path> <title…> [--backlog] [--assign <actor>] [--priority <level>]",
+    row: "new <path> <title…> [--backlog] [--assign <actor>] [--priority <level>] [--description <text>] [--edit]",
     path: ["new"],
-    args: ["<path>", "<title...>"],
-    options: ["--backlog", "--assign <actor>", "--priority <level>"],
+    // The title is required, and `new` says so itself: declared optional, so
+    // that one argument that is no path is answered as a missing path.
+    args: ["<path>", "[title...]"],
+    options: [
+      "--backlog",
+      "--assign <actor>",
+      "--priority <level>",
+      "--description <text>",
+      "--edit",
+      "--fields <list>",
+    ],
+  },
+  {
+    row: "edit <task> [--force]",
+    path: ["edit"],
+    args: ["<task>"],
+    options: ["--force", "--fields <list>"],
   },
   {
     row: "show <task> [--archived]",
     path: ["show"],
     args: ["<task>"],
-    options: ["--archived"],
+    options: ["--archived", "--fields <list>"],
   },
-  { row: "resume <task>", path: ["resume"], args: ["<task>"], options: [] },
   {
-    row: "ready [--scope <path>] [--all] [--local]",
+    row: "resume <task>",
+    path: ["resume"],
+    args: ["<task>"],
+    options: ["--fields <list>"],
+  },
+  {
+    row: "ready [--scope <path>] [--all] [--local] [--priority <level>] [--ids full|short]",
     path: ["ready"],
     args: [],
-    options: ["--scope <path>", "--all", "--local"],
+    options: [
+      "--scope <path>",
+      "--all",
+      "--local",
+      "--priority <level>",
+      "--ids <form>",
+      "--fields <list>",
+    ],
   },
   {
-    row: "mine [--as <actor>] [--local]",
+    row: "mine [--as <actor>] [--local] [--ids full|short]",
     path: ["mine"],
     args: [],
-    options: ["--local"],
+    options: ["--local", "--ids <form>", "--fields <list>"],
   },
   {
     row: "actors [--local]",
     path: ["actors"],
     args: [],
     options: ["--local"],
+  },
+  { row: "events", path: ["events"], args: [], options: [] },
+  {
+    row: "events check [<event>…] [--every <age>] [--timeout <seconds>] [--brief]",
+    path: ["events", "check"],
+    args: ["[event...]"],
+    options: ["--every <age>", "--timeout <seconds>", "--brief"],
   },
   {
     row: OVERVIEW_ROW,
@@ -112,48 +163,80 @@ const TABLE: Entry[] = [
     options: [
       ...SITUATIONS.map((word) => `--${word}`),
       "--active",
+      "--priority <level>",
+      "--updated-before <when>",
+      "--created-since <when>",
+      "--sort <key>",
+      "--reverse",
       "--depth <n>",
       "--top",
+      "--ids <form>",
+      "--where <condition>",
+      "--event <name>",
+      "--fields <list>",
     ],
   },
   {
     row: OVERVIEW_ROW,
     path: ["tree"],
     args: [],
-    options: ["--depth <n>", "--top"],
+    options: [
+      "--sort <key>",
+      "--reverse",
+      "--depth <n>",
+      "--top",
+      "--fields <list>",
+    ],
   },
-  transition("schedule", ["<task>"], false),
-  transition("defer", ["<task>"], false),
+  transition("schedule", ["<task>"], false, true),
+  transition("defer", ["<task>"], false, true),
   {
     row: TRANSITION_ROW,
     path: ["claim"],
     args: ["[task]"],
-    options: ["--next", "--scope <path>", "--force"],
+    options: ["--next", "--scope <path>", "--force", "--fields <list>"],
   },
-  transition("pause", ["<task>"], true),
+  transition("pause", ["<task>"], true, false, [
+    "--until <event>",
+    "--by <actor>",
+  ]),
   transition("release", ["<task>"], false),
   transition("done", ["<task>"], true),
-  transition("cancel", ["<task>"], true),
+  transition("cancel", ["<task>"], true, true),
   transition("reopen", ["<task>"], true),
   transition("handoff", ["<task>", "<actor>"], true),
   transition("assign", ["<task>", "<actor>"], false),
   transition("unassign", ["<task>"], false),
   transition("priority", ["<task>", "<level>"], false),
+  transition("wait", ["<task>", "<event>"], false, false, ["--by <actor>"]),
+  transition("unwait", ["<task>"], true),
   ...["dep", "after"].flatMap((name): Entry[] => [
     {
       row: DEP_ROW,
       path: [name, "add"],
       args: ["<task>", "<ref...>"],
-      options: [],
+      options: ["--force", "--fields <list>"],
     },
     {
       row: DEP_ROW,
       path: [name, "rm"],
       args: ["<task>", "<ref...>"],
-      options: [],
+      options: ["--force", "--fields <list>"],
     },
     { row: DEP_ROW, path: [name, "list"], args: ["<task>"], options: [] },
   ]),
+  {
+    row: "set <task> <key>=<value>…",
+    path: ["set"],
+    args: ["<task>", "<pairs...>"],
+    options: ["--force", "--fields <list>"],
+  },
+  {
+    row: "unset <task> <key>…",
+    path: ["unset"],
+    args: ["<task>", "<keys...>"],
+    options: ["--force", "--fields <list>"],
+  },
   {
     row: "move <task|group> <destination>",
     path: ["move"],
@@ -166,26 +249,58 @@ const TABLE: Entry[] = [
     args: ["[task]"],
     options: ["--force", "--resolved-before [when]", "--all-resolved"],
   },
-  { row: ARCHIVE_ROW, path: ["restore"], args: ["<path>"], options: [] },
+  {
+    row: ARCHIVE_ROW,
+    path: ["restore"],
+    args: ["<path>"],
+    options: ["--fields <list>"],
+  },
   { row: ARCHIVE_ROW, path: ["purge"], args: ["<path>"], options: [] },
-  { row: "delete <task>", path: ["delete"], args: ["<task>"], options: [] },
+  {
+    row: "delete <task> [--keep-children]",
+    path: ["delete"],
+    args: ["<task>"],
+    options: ["--keep-children"],
+  },
   {
     row: LOG_ROW,
     path: ["log"],
     args: ["[task]", "[text...]"],
-    options: ["--since <when>", "--local", "--archived"],
+    options: [
+      "--since <when>",
+      "--actor <actor>",
+      "--scope <path>",
+      "--local",
+      "--archived",
+      "--oneline",
+    ],
   },
   {
     row: 'note <task> "<text>"',
     path: ["note"],
     args: ["<task>", "<text...>"],
-    options: [],
+    options: ["--fields <list>"],
   },
   {
     row: "state <task> [--edit]",
     path: ["state"],
     args: ["<task>"],
     options: ["--edit"],
+  },
+  ...["zsh", "bash", "fish"].map(
+    (shell): Entry => ({
+      row: COMPLETION_ROW,
+      path: ["completion", shell],
+      args: [],
+      options: [],
+    }),
+  ),
+  // What the scripts call: the candidates for the last of the words.
+  {
+    row: COMPLETION_ROW,
+    path: ["completion", "candidates"],
+    args: ["[words...]"],
+    options: [],
   },
   { row: "heartbeat", path: ["heartbeat"], args: [], options: [] },
   { row: "session-end", path: ["session-end"], args: [], options: [] },
@@ -198,10 +313,10 @@ const TABLE: Entry[] = [
   { row: "validate [--fix]", path: ["validate"], args: [], options: ["--fix"] },
   { row: "reindex", path: ["reindex"], args: [], options: [] },
   {
-    row: "migrate [<alias>] [--map OLD=NEW …] [--map-phase OLD=NEW …]",
+    row: "migrate [<alias>] [--dry-run] [--map OLD=NEW …] [--map-phase OLD=NEW …]",
     path: ["migrate"],
     args: ["[alias]"],
-    options: ["--map <mapping>", "--map-phase <mapping>"],
+    options: ["--map <mapping>", "--map-phase <mapping>", "--dry-run"],
   },
 ];
 
@@ -410,6 +525,8 @@ interface Run {
   setup?: (s: Sandbox) => Promise<void>;
   /** Standard input of the run that succeeds. */
   stdin?: string;
+  /** What the caller's editor saves, for a command that opens one. */
+  editor?: string;
   /** The log the command appends to: its newest entry names the identity. */
   log?: (json: unknown) => string;
   /** What else shows that `--as agent` was honoured. */
@@ -447,6 +564,18 @@ const RUNS: Run[] = [
     log: taskLog("fresh-task"),
   },
   {
+    argv: ["edit", "assigned"],
+    editor: "# Reworded by its assignee",
+    check: async (json, s) => {
+      expect((json as TaskWithDerivedJson).title).toBe(
+        "Reworded by its assignee",
+      );
+      expect(await s.read(".tasks/assigned/task.md")).toContain(
+        "\n# Reworded by its assignee\n",
+      );
+    },
+  },
+  {
     argv: ["show", "assigned"],
     check: (json) => expect((json as TaskWithDerivedJson).ready).toBe(true),
   },
@@ -468,6 +597,47 @@ const RUNS: Run[] = [
     argv: ["actors"],
     check: (json) =>
       expect(json).toMatchObject({ actor: "agent", via: "tester" }),
+  },
+  {
+    argv: ["events"],
+    setup: (s) =>
+      s.tree({
+        events: { landing: "the change is merged" },
+        tasks: {
+          todo: { created: "2026-01-01T00:00:00Z", waits: { for: "landing" } },
+        },
+      }),
+    check: (json) =>
+      expect(json).toMatchObject({
+        declared: true,
+        events: [{ event: "landing", waiting: [{ id: "todo" }] }],
+      }),
+  },
+  {
+    // No event of this tree has a check: the waits are reported as recorded.
+    argv: ["events", "check", "landing", "--every", "12h"],
+    setup: (s) =>
+      s.tree({
+        events: { landing: "the change is merged" },
+        tasks: {
+          todo: { created: "2026-01-01T00:00:00Z", waits: { for: "landing" } },
+        },
+      }),
+    check: (json) =>
+      expect(json).toMatchObject({
+        declared: true,
+        events: [
+          {
+            event: "landing",
+            checked: false,
+            check: null,
+            waiting: [{ id: "todo", happened: null, evidence: null }],
+          },
+        ],
+        happened: 0,
+        open: 1,
+        failed: 0,
+      }),
   },
   { argv: ["list"], check: readyForAgent },
   { argv: ["tree"], check: readyForAgent },
@@ -509,6 +679,22 @@ const RUNS: Run[] = [
   { argv: ["assign", "todo", "alice"], log: taskLog("todo") },
   { argv: ["unassign", "assigned"], log: taskLog("assigned") },
   { argv: ["priority", "todo", "high"], log: taskLog("todo") },
+  {
+    argv: ["wait", "todo", "landing", "--by", "agent"],
+    setup: (s) => s.tree({ events: { landing: "the change is merged" } }),
+    log: taskLog("todo"),
+  },
+  {
+    argv: ["unwait", "todo", "-m", "merged"],
+    setup: (s) =>
+      s.tree({
+        events: { landing: "the change is merged" },
+        tasks: {
+          todo: { created: "2026-01-01T00:00:00Z", waits: { for: "landing" } },
+        },
+      }),
+    log: taskLog("todo"),
+  },
   { argv: ["dep", "add", "todo", "target"], log: taskLog("todo") },
   { argv: ["dep", "rm", "linked", "target"], log: taskLog("linked") },
   {
@@ -520,6 +706,23 @@ const RUNS: Run[] = [
   {
     argv: ["after", "list", "linked"],
     check: (json) => expect(json).toMatchObject({ field: "finishes_after" }),
+  },
+  {
+    argv: ["set", "todo", "branch=feature-x"],
+    log: taskLog("todo"),
+    check: (json) =>
+      expect((json as TaskWithDerivedJson).custom_fields).toEqual({
+        branch: "feature-x",
+      }),
+  },
+  {
+    argv: ["unset", "todo", "branch"],
+    setup: async (s) => {
+      const file = ".tasks/todo/task.md";
+      const text = await s.read(file);
+      await s.write(file, text.replace("\n---\n", "\nbranch: x\n---\n"));
+    },
+    log: taskLog("todo"),
   },
   { argv: ["move", "todo", "moved"], log: taskLog("moved") },
   {
@@ -562,6 +765,27 @@ const RUNS: Run[] = [
       expect(await s.read(".tasks/todo/state.md")).toBe(
         "## Done\n\n## Next\n\nShip it.\n",
       ),
+  },
+  ...["zsh", "bash", "fish"].map(
+    (shell): Run => ({
+      argv: ["completion", shell],
+      check: (json) => {
+        expect(json).toMatchObject({ shell });
+        expect((json as { script: string }).script).toContain(
+          "tasks completion candidates --",
+        );
+      },
+    }),
+  ),
+  {
+    // The words typed so far: `tasks show ` and the cursor.
+    argv: ["completion", "candidates", "show", ""],
+    check: (json) =>
+      expect(
+        (json as { candidates: Array<{ value: string }> }).candidates.map(
+          (candidate) => candidate.value,
+        ),
+      ).toEqual(["assigned", "backlog", "bare", "claimed", "linked", "todo"]),
   },
   {
     argv: ["validate"],
@@ -618,7 +842,9 @@ describe("every command", () => {
   it("of the table has a run below", () => {
     const run = new Set(
       RUNS.map((entry) =>
-        entry.argv[0] === "dep" || entry.argv[0] === "after"
+        ["dep", "after", "completion"].includes(entry.argv[0]!) ||
+        // `events` lists by itself, and has one subcommand.
+        entry.argv.slice(0, 2).join(" ") === "events check"
           ? entry.argv.slice(0, 2).join(" ")
           : entry.argv[0],
       ),
@@ -657,9 +883,19 @@ describe("every command", () => {
       }
       expect(await filesUnder(s.root)).toEqual(before);
       if (entry.stdin !== undefined) feedStdin(entry.stdin);
+      // A stand-in editor that saves `entry.editor`, kept beside the tree.
+      const env: Record<string, string> = {};
+      if (entry.editor !== undefined) {
+        const script = path.join(s.root, "editor.sh");
+        await fs.writeFile(
+          script,
+          `#!/bin/sh\nprintf '%s' '${entry.editor}' > "$1"\n`,
+        );
+        env.VISUAL = `sh ${script}`;
+      }
 
       const result = await s.runWith(
-        outside,
+        { ...outside, env },
         ...entry.argv,
         "-C",
         dir,

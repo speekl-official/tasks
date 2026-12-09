@@ -16,10 +16,38 @@ import type {
  * session — which is the fence that stops a session superseded by a takeover
  * from writing over the new claimant's work. An orphaned claim protects
  * nothing: the assignee rule decides, and the write records the claim it
- * went past. An assigned task admits its assignee and the assignees of its
- * ancestors; anything else admits anyone. `claim` is the exception: another
- * claim is someone else's work to take over, whoever the actor is.
+ * went past. An assigned task admits its assignee, the assignees of its
+ * ancestors and the owners the tree names; anything else admits anyone.
+ * `claim` is the exception: another claim is someone else's work to take
+ * over, whoever the actor is.
+ *
+ * An owner is authorized and nothing more: readiness, holds and the
+ * preconditions of a command are decided elsewhere and do not read the
+ * owners, so naming one changes who may write, never what is ready.
  */
+
+/**
+ * What each command does to a task, as the words after "may": a command's
+ * name is a word of the command line and not always a verb (`may priority
+ * it`, `may done it`). A command not listed here reads as its own verb.
+ */
+const ACTS: Readonly<Record<string, string>> = {
+  done: "close it",
+  handoff: "hand it off",
+  priority: "change its priority",
+  state: "write its state.md",
+  dep: "change what it depends on",
+  after: "change what it finishes after",
+  set: "set its keys",
+  unset: "set its keys",
+  wait: "put it on a wait",
+  unwait: "end its wait",
+};
+
+/** `close it`, `change its priority`, `defer it`: what `command` does. */
+export function actOf(command: string): string {
+  return Object.hasOwn(ACTS, command) ? ACTS[command]! : `${command} it`;
+}
 
 /** A claim a write went past: an orphaned one, or one `--force` overrode. */
 export interface SupersededClaim {
@@ -37,12 +65,17 @@ export interface AuthorizationFacts {
   task: Task;
   /** Its ancestors, for the assignee rule. */
   ancestors: readonly Task[];
+  /** The owners of the tree that holds the task; empty when it names none. */
+  owners: readonly string[];
   identity: Identity;
   /** The liveness of its claim, or `null` when the caller sees no claim. */
   claimed: ClaimLiveness | null;
   /** The id as output and error details name it. */
   shown: string;
-  /** The command, for messages: `claim`, `pause`, `edit`, `delete`, `move`. */
+  /**
+   * The command, for messages: `claim`, `pause`, `state`, `dep`, `delete`,
+   * `move`; its refusal says what the command does (`actOf`).
+   */
   command: string;
 }
 
@@ -82,18 +115,22 @@ export function judgeAuthorization(facts: AuthorizationFacts): Verdict {
   return assigneeVerdict(facts, superseded);
 }
 
-/** Authority flows down: the assignee, or the assignee of an ancestor. */
+/**
+ * Authority flows down: the assignee, or the assignee of an ancestor; and an
+ * owner of the tree stands above every task of it.
+ */
 function assigneeVerdict(
   facts: AuthorizationFacts,
   superseded: SupersededClaim | null,
 ): Verdict {
-  const { task, ancestors, identity } = facts;
+  const { task, ancestors, owners, identity } = facts;
   const assignee = task.frontmatter.assignee;
   const actor = identity.actor;
   if (
     assignee === null ||
     assignee === actor ||
-    ancestors.some((ancestor) => ancestor.frontmatter.assignee === actor)
+    ancestors.some((ancestor) => ancestor.frontmatter.assignee === actor) ||
+    owners.includes(actor)
   ) {
     return { admitted: true, superseded };
   }
@@ -170,7 +207,7 @@ function claimantRefusal(
       ? claimed.liveness === "live"
         ? "a claim on live work is refused"
         : "a claim whose liveness cannot be judged is refused"
-      : `only its claimant may ${command} it`;
+      : `only its claimant may ${actOf(command)}`;
   return TaskError.conflict(
     `${shown} is claimed by ${claimText(task.frontmatter, claimed)}; ${rule}. Pass --force to override.`,
     {
@@ -180,11 +217,21 @@ function claimantRefusal(
   );
 }
 
+/**
+ * Whom the assignee rule admits, for its refusal: `agent or the assignee of
+ * an ancestor`, and the owners by name where the tree names any.
+ */
+function admittedText(assignee: string | null, owners: readonly string[]) {
+  if (owners.length === 0) return `${assignee} or the assignee of an ancestor`;
+  const named = owners.length === 1 ? "the owner" : "an owner";
+  return `${assignee}, the assignee of an ancestor or ${named} of this tree (${owners.join(", ")})`;
+}
+
 function assigneeRefusal(facts: AuthorizationFacts): TaskError {
-  const { task, shown, command, claimed } = facts;
+  const { task, shown, command, claimed, owners } = facts;
   const assignee = task.frontmatter.assignee;
   return TaskError.conflict(
-    `${shown} is assigned to ${assignee}: while no live session claims it, only ${assignee} or the assignee of an ancestor may ${command} it. Pass --force to override.`,
+    `${shown} is assigned to ${assignee}: while no live session claims it, only ${admittedText(assignee, owners)} may ${actOf(command)}. Pass --force to override.`,
     {
       ...authorizationDetailsOf(shown, task.frontmatter, claimed),
       kind: "authorization",

@@ -1,3 +1,5 @@
+import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
@@ -8,7 +10,7 @@ import type { LogEntriesJson, LogEntryJson } from "../src/core/types.js";
 import { readLog } from "../src/core/workspace.js";
 import type { TreeSpec } from "./fixtures.js";
 import type { CliResult, Sandbox } from "./helpers.js";
-import { treeSandbox } from "./helpers.js";
+import { asTerminal, treeSandbox } from "./helpers.js";
 
 let sandbox: Sandbox | undefined;
 
@@ -49,7 +51,9 @@ describe("log <task> <text>", () => {
 
     const result = await s.run("log", "a", "Found the cause: a stale cache.");
     expect(result.code).toBe(0);
-    expect(stripVTControlCharacters(result.stdout)).toContain("✓ log x/a:");
+    expect(stripVTControlCharacters(result.stdout)).toBe(
+      "✓ log x/a: Found the cause: a stale cache.\n",
+    );
 
     expect(await s.read(".tasks/x/a/task.md")).toBe(manifest);
     const entries = await readLog(path.join(s.tasksDir, "x", "a"));
@@ -148,16 +152,11 @@ describe("log <task> <text>", () => {
 
 describe("log <task> (read)", () => {
   it("prints one task's entries, oldest first, as the entries object", async () => {
+    // Stamped once: computed twice, the two stamps can straddle a second.
+    const first = entry(ago(60), "bob", "first");
+    const second = entry(ago(5), "alice", "second\ntwo lines");
     const s = await box({
-      tasks: {
-        a: {
-          log:
-            entry(ago(60), "bob", "first") +
-            "\n" +
-            entry(ago(5), "alice", "second\ntwo lines"),
-        },
-        b: {},
-      },
+      tasks: { a: { log: `${first}\n${second}` }, b: {} },
     });
     const result = await s.run("log", "a", "--json");
     expect(result.code).toBe(0);
@@ -168,14 +167,22 @@ describe("log <task> (read)", () => {
       ["a", "alice", "second\ntwo lines"],
     ]);
     // Nothing was written: a read.
-    expect(await s.read(".tasks/a/log.md")).toBe(
-      entry(ago(60), "bob", "first") +
-        "\n" +
-        entry(ago(5), "alice", "second\ntwo lines"),
-    );
+    expect(await s.read(".tasks/a/log.md")).toBe(`${first}\n${second}`);
 
+    // For a person: the task once, then each entry under when and who.
     const human = await s.run("log", "a");
-    expect(stripVTControlCharacters(human.stdout)).toContain("bob  a\n  first");
+    const lines = stripVTControlCharacters(human.stdout).trimEnd().split("\n");
+    expect(lines[0]).toBe("a");
+    expect(lines[2]).toMatch(/^\S+Z bob$/);
+    expect(lines.slice(3, 7)).toEqual([
+      "  first",
+      "",
+      expect.stringMatching(/^\S+Z alice$/),
+      "  second",
+    ]);
+    expect(lines[7]).toBe("  two lines");
+    // No heading repeats the id.
+    expect(lines.filter((line) => /\ba\b/.test(line))).toEqual(["a"]);
     const empty = await s.run("log", "b", "--json");
     expect(empty.json<LogEntriesJson>()).toEqual({ count: 0, entries: [] });
     expect(
@@ -355,10 +362,380 @@ describe("log --since", () => {
     expect(empty.json<LogEntriesJson>()).toEqual({ count: 0, entries: [] });
   });
 
-  it("refuses a --since it cannot read", async () => {
+  it("refuses a --since it cannot read, after the tree and the usage checks as before", async () => {
     const { s } = await history();
     const result = await s.run("log", "--since", "yesterday", "--json");
     expect(result.code).toBe(2);
     expect(errorOf(result).details).toMatchObject({ since: "yesterday" });
+
+    // Text beside --since is the refusal 1.0.0 gave, bound unread.
+    const both = await s.run(
+      "log",
+      "a",
+      "text",
+      "--since",
+      "yesterday",
+      "--json",
+    );
+    expect(both.code).toBe(2);
+    expect(errorOf(both).details).toEqual({ task: "a", since: "yesterday" });
+
+    // --local belongs to the listing; a single task's read refuses it too.
+    const local = await s.run("log", "a", "--since", "1d", "--local", "--json");
+    expect(local.code).toBe(2);
+    expect(errorOf(local).details).toEqual({ task: "a", since: "1d" });
+
+    // Without a tree, the missing tree is reported first, as for every command.
+    const nowhere = await fs.mkdtemp(path.join(os.tmpdir(), "tasks-nowhere-"));
+    try {
+      const lost = await s.run(
+        "-C",
+        nowhere,
+        "log",
+        "--since",
+        "yesterday",
+        "--json",
+      );
+      expect(lost.code).toBe(3);
+    } finally {
+      await fs.rm(nowhere, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("log filters", () => {
+  /** Two actors over a nested epic and a listed project. */
+  async function nested(): Promise<Sandbox> {
+    const s = await box({
+      tasks: {
+        epic: { log: entry(ago(2 * DAY), "alice", "epic two days ago") },
+        "epic/part": {
+          log: [
+            entry(ago(3 * DAY), "bob", "part three days ago"),
+            entry(ago(30), "bob", "part half an hour ago"),
+          ].join("\n"),
+        },
+        other: { log: entry(ago(60), "alice", "other an hour ago") },
+      },
+    });
+    await s.project("backend", "../backend", {
+      tasks: { x: { log: entry(ago(60), "alice", "x an hour ago") } },
+    });
+    return s;
+  }
+
+  function texts(result: CliResult): string[] {
+    expect(result.code).toBe(0);
+    return result.json<LogEntriesJson>().entries.map((e) => e.text);
+  }
+
+  it("keeps one actor's entries with --actor, across trees", async () => {
+    const s = await nested();
+    expect(
+      texts(await s.run("log", "--since", "7d", "--actor", "alice", "--json")),
+    ).toEqual(["epic two days ago", "other an hour ago", "x an hour ago"]);
+    expect(
+      texts(await s.run("log", "--since", "7d", "--actor", "nobody", "--json")),
+    ).toEqual([]);
+  });
+
+  it("keeps a subtree of the local tree with --scope, and the two combine", async () => {
+    const s = await nested();
+    const scoped = await s.run(
+      "log",
+      "--since",
+      "7d",
+      "--scope",
+      "epic",
+      "--json",
+    );
+    expect(texts(scoped)).toEqual([
+      "part three days ago",
+      "epic two days ago",
+      "part half an hour ago",
+    ]);
+    expect(scoped.json<LogEntriesJson>().entries.map((e) => e.task)).toEqual([
+      "epic/part",
+      "epic",
+      "epic/part",
+    ]);
+    expect(
+      texts(
+        await s.run(
+          "log",
+          "--since",
+          "7d",
+          "--scope",
+          "epic",
+          "--actor",
+          "bob",
+          "--json",
+        ),
+      ),
+    ).toEqual(["part three days ago", "part half an hour ago"]);
+  });
+
+  it("refuses a scope that names nothing, as an overview does", async () => {
+    const s = await nested();
+    const result = await s.run(
+      "log",
+      "--since",
+      "7d",
+      "--scope",
+      "nope",
+      "--json",
+    );
+    expect(result.code).toBe(3);
+    expect(errorOf(result).details).toMatchObject({ scope: "nope" });
+  });
+
+  it("reads one task's history since a time, by actor on request", async () => {
+    const s = await nested();
+    const recent = await s.run("log", "epic/part", "--since", "1d", "--json");
+    expect(recent.json<LogEntriesJson>()).toMatchObject({
+      count: 1,
+      entries: [{ task: "epic/part", text: "part half an hour ago" }],
+    });
+    expect(
+      texts(await s.run("log", "epic/part", "--actor", "bob", "--json")),
+    ).toEqual(["part three days ago", "part half an hour ago"]);
+    expect(
+      texts(
+        await s.run(
+          "log",
+          "epic/part",
+          "--since",
+          "1d",
+          "--actor",
+          "alice",
+          "--json",
+        ),
+      ),
+    ).toEqual([]);
+  });
+
+  it("refuses the filters where they mean nothing", async () => {
+    const s = await nested();
+    const refused: Array<[string[], Record<string, unknown>]> = [
+      [
+        ["log", "epic", "a", "note", "--since", "1d"],
+        { task: "epic", since: "1d" },
+      ],
+      [
+        ["log", "epic", "--since", "1d", "--scope", "epic"],
+        { task: "epic", scope: "epic" },
+      ],
+      [["log", "epic", "--scope", "epic"], { task: "epic", scope: "epic" }],
+      [
+        ["log", "epic", "a", "note", "--actor", "bob"],
+        { task: "epic", actor: "bob" },
+      ],
+    ];
+    for (const [argv, details] of refused) {
+      const result = await s.run(...argv, "--json");
+      expect({ argv, code: result.code }).toEqual({ argv, code: 2 });
+      expect(errorOf(result).details).toMatchObject(details);
+    }
+    // Without --since and without a task there is no listing to filter.
+    expect((await s.run("log", "--actor", "bob", "--json")).code).toBe(2);
+  });
+});
+
+describe("log --oneline", () => {
+  const LONG =
+    "Сверил три варианта округления и свёл их в таблицу в design.md. ".repeat(
+      6,
+    );
+
+  /** A day of entries across tasks with long ids, some long, one archived. */
+  async function day(): Promise<Sandbox> {
+    return box({
+      tasks: {
+        "ops/ledger-reconciliation/daily-close-export": {
+          log:
+            entry(ago(20 * 60), "tester", "new: TODO") +
+            "\n" +
+            `## ${ago(3 * 60)} agent via alice s:s1\nhandoff alice: IN_PROGRESS → PAUSED\n${LONG}\n`,
+        },
+        "ops/payments/refund": { log: entry(ago(90), "tester", LONG) },
+        "ops/payments/empty": { log: `## ${ago(30)} tester\n\n` },
+        old: { log: entry(ago(3 * DAY), "tester", "long ago") },
+      },
+      archived: {
+        "gone/task": {
+          status: "DONE",
+          log: entry(ago(60), "tester", "done: TODO → DONE"),
+        },
+      },
+    });
+  }
+
+  it("prints one line per entry: its age, who made it, its task, its first line", async () => {
+    const s = await day();
+    const listed = await s.run("log", "--since", "1d", "--oneline");
+    expect(listed.code).toBe(0);
+    const lines = stripVTControlCharacters(listed.stdout).trimEnd().split("\n");
+    expect(lines).toEqual([
+      "20h  tester           ops/ledger-reconciliation/daily-close-export  new: TODO",
+      "3h   agent via alice  ops/ledger-reconciliation/daily-close-export  handoff alice: IN_PROGRESS → PAUSED",
+      `1h   tester           ops/payments/refund                           ${LONG.trimEnd()}`,
+      "30m  tester           ops/payments/empty",
+    ]);
+    // The same listing as blocks takes more than twice the lines.
+    const blocks = await s.run("log", "--since", "1d");
+    expect(blocks.stdout.trimEnd().split("\n").length).toBeGreaterThan(
+      2 * lines.length,
+    );
+  });
+
+  it("never runs wider than the terminal: the text gives way, never the id", async () => {
+    const s = await day();
+    for (const width of [80, 100, 120, 160]) {
+      const listed = await asTerminal({ stdout: width }, () =>
+        s.run("log", "--since", "1d", "--oneline"),
+      );
+      const lines = stripVTControlCharacters(listed.stdout)
+        .trimEnd()
+        .split("\n");
+      expect(lines, String(width)).toHaveLength(4);
+      for (const line of lines) {
+        expect(line.length, `${width}: ${line}`).toBeLessThanOrEqual(width);
+        expect(line).toMatch(
+          /ops\/(ledger-reconciliation\/daily-close-export|payments\/(refund|empty))/,
+        );
+      }
+      expect(lines[2]!.endsWith("…"), String(width)).toBe(true);
+    }
+  });
+
+  it("cuts the text down to a lone ellipsis while the id fits, and only then runs over", async () => {
+    async function line(id: string): Promise<string> {
+      await sandbox?.cleanup();
+      const s = await box({
+        tasks: { [id]: { log: entry(ago(90), "tester", LONG) } },
+      });
+      const listed = await asTerminal({ stdout: 80 }, () =>
+        s.run("log", "--since", "1d", "--oneline"),
+      );
+      return stripVTControlCharacters(listed.stdout).trimEnd();
+    }
+    // 1h, tester and a 61-character id leave five columns to the text.
+    const id = `${"a".repeat(30)}/${"b".repeat(30)}`;
+    const fits = await line(id);
+    expect(fits).toBe(`1h  tester  ${id}  ${LONG.slice(0, 4)}…`);
+    expect(fits.length).toBe(80);
+    // One column: the ellipsis alone, and the line still fits.
+    const tight = `${"a".repeat(30)}/${"b".repeat(34)}`;
+    expect(await line(tight)).toBe(`1h  tester  ${tight}  …`);
+    // Not even the gap and the ellipsis fit: the text is left out.
+    const longer = `${"a".repeat(30)}/${"c".repeat(44)}`;
+    const over = await line(longer);
+    expect(over).toBe(`1h  tester  ${longer}`);
+    // The id is never cut: a line whose rest alone is wider runs over.
+    expect(over.length).toBeGreaterThan(80);
+  });
+
+  it("is never wider than an 80-column terminal while the columns before the text fit", async () => {
+    async function line(id: string): Promise<string> {
+      await sandbox?.cleanup();
+      const s = await box({
+        tasks: { [id]: { log: entry(ago(90), "alice", LONG) } },
+      });
+      const listed = await asTerminal({ stdout: 80 }, () =>
+        s.run("log", "--since", "1d", "--oneline"),
+      );
+      return stripVTControlCharacters(listed.stdout).trimEnd();
+    }
+    // 1h, alice and a 66-character id leave one column: the ellipsis.
+    const at66 = "a".repeat(66);
+    expect(await line(at66)).toBe(`1h  alice  ${at66}  …`);
+    expect((await line(at66)).length).toBe(80);
+    // From 67 on the id fits and its gap and the ellipsis do not: no text.
+    for (const length of [67, 68]) {
+      const id = "a".repeat(length);
+      const shown = await line(id);
+      expect(shown).toBe(`1h  alice  ${id}`);
+      expect(shown.length).toBeLessThanOrEqual(80);
+    }
+  });
+
+  it("leaves the text out of every line of a listing when a longer id takes its room", async () => {
+    const ids = [66, 67, 68].map((length) => "a".repeat(length));
+    const s = await box({
+      tasks: Object.fromEntries(
+        ids.map((id) => [id, { log: entry(ago(90), "alice", LONG) }]),
+      ),
+    });
+    const listed = await asTerminal({ stdout: 80 }, () =>
+      s.run("log", "--since", "1d", "--oneline"),
+    );
+    const lines = stripVTControlCharacters(listed.stdout)
+      .trimEnd()
+      .split("\n")
+      .sort((a, b) => a.length - b.length);
+    // The id column is as wide as the longest: the text has no room left.
+    expect(lines).toEqual(ids.map((id) => `1h  alice  ${id}`));
+    expect(lines.map((one) => one.length)).toEqual([77, 78, 79]);
+  });
+
+  it("leaves the task out of one task's log, and marks an archived entry in a listing", async () => {
+    const s = await day();
+    const one = await s.run(
+      "log",
+      "ops/ledger-reconciliation/daily-close-export",
+      "--oneline",
+    );
+    expect(stripVTControlCharacters(one.stdout).trimEnd().split("\n")).toEqual([
+      "20h  tester           new: TODO",
+      "3h   agent via alice  handoff alice: IN_PROGRESS → PAUSED",
+    ]);
+    const since = await s.run(
+      "log",
+      "daily-close-export",
+      "--since",
+      "12h",
+      "--oneline",
+    );
+    expect(stripVTControlCharacters(since.stdout).trimEnd()).toBe(
+      "3h  agent via alice  handoff alice: IN_PROGRESS → PAUSED",
+    );
+
+    const archived = await s.run(
+      "log",
+      "--since",
+      "2h",
+      "--oneline",
+      "--archived",
+    );
+    expect(stripVTControlCharacters(archived.stdout)).toContain(
+      "1h   tester  gone/task (archived)",
+    );
+    expect(
+      stripVTControlCharacters(
+        (await s.run("log", "--since", "10m", "--oneline")).stdout,
+      ).trim(),
+    ).toBe("No log entries.");
+  });
+
+  it("shapes the listing for a person only: the JSON is the same with and without it", async () => {
+    const s = await day();
+    const plainJson = await s.run("log", "--since", "1d", "--json");
+    const oneline = await s.run("log", "--since", "1d", "--oneline", "--json");
+    expect(oneline.code).toBe(0);
+    expect(oneline.json<LogEntriesJson>()).toEqual(
+      plainJson.json<LogEntriesJson>(),
+    );
+    expect(oneline.json<LogEntriesJson>().entries[1]?.text).toContain(
+      LONG.trimEnd(),
+    );
+  });
+
+  it("is refused with a text to append", async () => {
+    const s = await day();
+    const before = await s.read(".tasks/old/log.md");
+    const result = await s.run("log", "old", "a note", "--oneline", "--json");
+    expect(result.code).toBe(2);
+    expect(errorOf(result).message).toContain("--oneline shapes a listing");
+    expect(await s.read(".tasks/old/log.md")).toBe(before);
   });
 });

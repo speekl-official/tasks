@@ -1,3 +1,4 @@
+import fs from "node:fs/promises";
 import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
@@ -10,6 +11,7 @@ import type { TaskWithDerivedJson } from "../src/core/types.js";
 import { readLog } from "../src/core/workspace.js";
 import type { CliResult, Sandbox } from "./helpers.js";
 import { treeSandbox } from "./helpers.js";
+import { treeFiles } from "./transitions-support.js";
 
 let sandbox: Sandbox | undefined;
 
@@ -306,6 +308,43 @@ describe("new", () => {
     expect(tree.byId.get("epic/b")?.parent).toBe("epic");
   });
 
+  it("says so when the path was a group that holds tasks, and names the way back", async () => {
+    sandbox = await treeSandbox({
+      tasks: {
+        "ops/payments/a": {},
+        "ops/payments/b": { status: "DONE" },
+        "ops/payments/b/deep": { status: "DONE" },
+        "solo/only": {},
+      },
+      groups: ["empty"],
+    });
+    const adopted = await sandbox.run("new", "ops/payments", "Typed the group");
+    expect(adopted.code).toBe(0);
+    const lines = stripVTControlCharacters(adopted.stdout).split("\n");
+    expect(lines[0]).toBe("✓ new ops/payments");
+    // Children, not every task beneath: `b/deep` stays the child of `b`.
+    expect(lines[2]).toBe(
+      "  ! ops/payments was a group: the 2 tasks in it are now its children",
+    );
+    expect(lines[3]).toBe(
+      "    `tasks delete ops/payments --keep-children` takes the task back and leaves them in place",
+    );
+
+    const one = await sandbox.run("new", "solo", "One beneath");
+    expect(stripVTControlCharacters(one.stdout)).toContain(
+      "! solo was a group: the task in it is now its child",
+    );
+
+    // A group that holds no task, and a path that was no group, say nothing.
+    for (const id of ["empty", "fresh/one"]) {
+      const quiet = await sandbox.run("new", id, "Nothing to adopt");
+      expect(quiet.code, id).toBe(0);
+      expect(stripVTControlCharacters(quiet.stdout), id).not.toContain(
+        "was a group",
+      );
+    }
+  });
+
   it("refuses BACKLOG over a group whose tasks are scheduled; TODO adopts them", async () => {
     sandbox = await treeSandbox({
       tasks: {
@@ -394,5 +433,267 @@ describe("new", () => {
     const index = await sandbox.read(".tasks/index.md");
     expect(index).not.toContain("stale");
     expect(index).toContain("[a](a/)");
+  });
+});
+
+describe("new: what a person types", () => {
+  it("says the path is missing when the one argument is a title, with an example", async () => {
+    sandbox = await treeSandbox({});
+    const result = await sandbox.run("new", "No path at all", "--json");
+    expect(result.code).toBe(2);
+    const error = errorOf(result);
+    expect(error.message).toContain(
+      'tasks new needs the task\'s path before its title, for example `tasks new no-path-at-all "No path at all"`.',
+    );
+    // The rule in words, beside the pattern.
+    expect(error.message).toContain(
+      'a path is one or more names joined by "/", each of lower-case letters, digits and hyphens',
+    );
+    // A missing argument was the parser's refusal in 1.0.0: the kind a
+    // caller branched on then is still there.
+    expect(error.details).toEqual({
+      kind: "parser",
+      title: "No path at all",
+      suggestion: "no-path-at-all",
+    });
+
+    // One argument that is a path lacks its title, and is told so.
+    const path1 = await sandbox.run("new", "ops/refund", "--json");
+    expect(path1.code).toBe(2);
+    expect(errorOf(path1).message).toBe(
+      'A task needs a title after its path: tasks new ops/refund "<title>".',
+    );
+    expect(errorOf(path1).details).toEqual({
+      kind: "parser",
+      path: "ops/refund",
+      title: "",
+    });
+    const group = await sandbox.run("new", "ops/payments/", "--json");
+    expect(group.code).toBe(2);
+    expect(errorOf(group).message).toContain(
+      'it needs the task\'s own name and a title: tasks new ops/payments/<name> "<title>".',
+    );
+    expect(errorOf(group).details).toMatchObject({ kind: "parser" });
+    // A blank title was given, and refused by the command then as now.
+    const blank = await sandbox.run("new", "ops/refund", " ", "--json");
+    expect(blank.code).toBe(2);
+    expect(errorOf(blank).details).toEqual({ path: "ops/refund", title: "" });
+    expect(await sandbox.exists(".tasks/ops")).toBe(false);
+  });
+
+  it("refuses a path that ends with a slash and proposes one whose last name comes from the title", async () => {
+    sandbox = await treeSandbox({ tasks: { "ops/payments/a": {} } });
+    const result = await sandbox.run(
+      "new",
+      "ops/payments/",
+      "Typed the group by mistake",
+      "--json",
+    );
+    expect(result.code).toBe(2);
+    const error = errorOf(result);
+    expect(error.message).toContain(
+      'for example `tasks new ops/payments/typed-the-group-by-mistake "Typed the group by mistake"`',
+    );
+    expect(error.details).toEqual({
+      path: "ops/payments/",
+      suggestion: "ops/payments/typed-the-group-by-mistake",
+    });
+    // Nothing was named for the caller: no task was created.
+    expect((await sandbox.loadTree()).tasks.map((task) => task.id)).toEqual([
+      "ops/payments/a",
+    ]);
+
+    // A title no name can be made from leaves the name to the person.
+    const cyrillic = await sandbox.run(
+      "new",
+      "api:ops/",
+      "Возврат разницы",
+      "--json",
+    );
+    expect(cyrillic.code).toBe(2);
+    expect(errorOf(cyrillic).message).toContain(
+      'for example `tasks new api:ops/<name> "Возврат разницы"`',
+    );
+    expect(errorOf(cyrillic).details).toEqual({
+      path: "api:ops/",
+      suggestion: null,
+    });
+
+    // The proposal, accepted, creates the task.
+    expect(
+      (
+        await sandbox.run(
+          "new",
+          "ops/payments/typed-the-group-by-mistake",
+          "Typed the group by mistake",
+        )
+      ).code,
+    ).toBe(0);
+  });
+
+  it("prints the path of task.md in the confirmation", async () => {
+    sandbox = await treeSandbox({});
+    const result = await sandbox.run("new", "ops/refund", "Refund the round");
+    expect(stripVTControlCharacters(result.stdout)).toBe(
+      "✓ new ops/refund\n  TODO · .tasks/ops/refund/task.md\n",
+    );
+  });
+
+  it("writes --description under ## Description of the scaffold", async () => {
+    sandbox = await treeSandbox({});
+    const text =
+      "Customers were charged the rounded-up amount.\n\nRefund the difference once.";
+    const result = await sandbox.run(
+      "new",
+      "ops/refund",
+      "Refund the round",
+      "--description",
+      `${text}\n\n`,
+      "--json",
+    );
+    expect(result.code).toBe(0);
+    expect(await sandbox.read(".tasks/ops/refund/task.md")).toContain(
+      `# Refund the round\n\n## Description\n\n${text}\n\n## Acceptance criteria\n\n- [ ]\n\n## Notes\n`,
+    );
+    const empty = await sandbox.run(
+      "new",
+      "ops/empty",
+      "Nothing to say",
+      "--description",
+      "  \n",
+      "--json",
+    );
+    expect(empty.code).toBe(2);
+    expect(errorOf(empty).message).toContain("--description needs the text");
+    expect(await sandbox.exists(".tasks/ops/empty")).toBe(false);
+  });
+});
+
+describe("new --edit", () => {
+  /** A stand-in editor: keeps what it was given, then saves `content`. */
+  async function editor(options: {
+    content?: string;
+    code?: number;
+  }): Promise<{ env: { VISUAL: string; EDITOR: undefined } }> {
+    const script = path.join(sandbox!.root, "editor.sh");
+    const act =
+      options.code !== undefined
+        ? `exit ${options.code}`
+        : `printf '%s' '${options.content ?? ""}' > "$1"`;
+    await fs.writeFile(
+      script,
+      `#!/bin/sh\ncp "$1" "$(dirname "$0")/seen.md"\n${act}\n`,
+    );
+    return { env: { VISUAL: `sh ${script}`, EDITOR: undefined } };
+  }
+
+  it("opens the new task's body, with its description, and writes back what was saved", async () => {
+    sandbox = await treeSandbox({ actors: { tester: null, agent: null } });
+    const saved =
+      "# Refund the round\n\n## Description\n\nWritten in the editor.";
+    const result = await sandbox.runWith(
+      await editor({ content: saved }),
+      "new",
+      "ops/refund",
+      "Refund the round",
+      "--description",
+      "From the command line.",
+      "--assign",
+      "agent",
+      "--edit",
+    );
+    expect(result.code).toBe(0);
+    expect(stripVTControlCharacters(result.stdout)).toBe(
+      "✓ new ops/refund\n  TODO · .tasks/ops/refund/task.md\n  the body is as you saved it\n",
+    );
+    // The editor started from the scaffold the task was created with.
+    expect(
+      await fs.readFile(path.join(sandbox.root, "seen.md"), "utf8"),
+    ).toContain("## Description\n\nFrom the command line.\n\n## Acceptance");
+    const manifest = await sandbox.read(".tasks/ops/refund/task.md");
+    expect(manifest.endsWith(`---\n\n${saved}\n`)).toBe(true);
+    expect(manifest).toContain("assignee: agent");
+    // Wording one's own new task is part of creating it: no authorization
+    // stands in the way, and the log holds the creation alone.
+    expect(
+      (await readLog(path.join(sandbox.tasksDir, "ops", "refund"))).map(
+        (entry) => entry.text,
+      ),
+    ).toEqual(["new: TODO"]);
+  });
+
+  it("leaves the scaffold when the editor saves it unchanged", async () => {
+    sandbox = await treeSandbox({});
+    const scaffold = renderTaskFile(
+      {
+        status: "TODO",
+        priority: "normal",
+        depends_on: [],
+        finishes_after: [],
+        assignee: null,
+        claimed_by: null,
+        claimed_at: null,
+        claimed_session: null,
+        created: "2026-01-01T00:00:00Z",
+        updated: "2026-01-01T00:00:00Z",
+      },
+      [],
+      taskBodyTemplate("Keep it"),
+    );
+    const body = scaffold.slice(scaffold.indexOf("# Keep it"));
+    const result = await sandbox.runWith(
+      await editor({ content: body }),
+      "new",
+      "keep",
+      "Keep it",
+      "--edit",
+    );
+    expect(result.code).toBe(0);
+    expect(stripVTControlCharacters(result.stdout)).toContain(
+      "the body was left as scaffolded",
+    );
+    expect(await sandbox.read(".tasks/keep/task.md")).toContain(body);
+  });
+
+  it("keeps the task it created when the editor fails, and names the way to try again", async () => {
+    sandbox = await treeSandbox({});
+    const result = await sandbox.runWith(
+      await editor({ code: 2 }),
+      "new",
+      "ops/refund",
+      "Refund the round",
+      "--edit",
+      "--json",
+    );
+    expect(result.code).toBe(4);
+    const error = errorOf(result);
+    expect(error.details).toMatchObject({
+      kind: "editor",
+      created: "ops/refund",
+    });
+    expect(error.message).toContain(
+      "ops/refund was created with the scaffolded body; `tasks edit ops/refund` opens it again.",
+    );
+    expect(await sandbox.exists(".tasks/ops/refund/task.md")).toBe(true);
+  });
+
+  it("refuses without an editor before it creates anything", async () => {
+    sandbox = await treeSandbox({ tasks: { a: {} } });
+    const before = await treeFiles(sandbox);
+    const result = await sandbox.runWith(
+      { env: { VISUAL: undefined, EDITOR: " " } },
+      "new",
+      "ops/refund",
+      "Refund the round",
+      "--edit",
+      "--json",
+    );
+    expect(result.code).toBe(2);
+    const error = errorOf(result);
+    expect(error.message).toContain("set VISUAL or EDITOR");
+    // Nothing to open again: the message does not speak of a created task.
+    expect(error.message).not.toContain("was created");
+    expect(error.details).toEqual({ variables: ["VISUAL", "EDITOR"] });
+    expect(await treeFiles(sandbox)).toEqual(before);
   });
 });

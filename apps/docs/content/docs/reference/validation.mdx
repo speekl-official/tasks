@@ -46,6 +46,7 @@ status survives in a `task.md` is a person's decision.
 | `archived-path-conflict`         | A live task sits at a path an archived task reserves.                                                  |
 | `duplicate-id`                   | An interrupted cross-filesystem move left the same task twice, recorded by a `.moving` marker: keep one copy, then delete the marker. |
 | `log-conflict-markers`           | A `log.md` holds version-control conflict markers: keep both entries, in time order.                  |
+| `undeclared-key`                 | A frontmatter key outside the `custom_fields` that `config.yml` declares: a typo, or a list that is behind. Add it to the list, or take it out of the file. Only once the list is set. |
 
 ## Warnings
 
@@ -55,11 +56,17 @@ status survives in a `task.md` is a person's decision.
 | `todo-with-state`      | A `TODO` task has a `state.md`: started work is `PAUSED`, not `TODO`.                                       |
 | `unsatisfiable-ref`    | A reference of an open task can never be satisfied: missing, archived, cancelled (for `depends_on`), in a project that does not resolve, is not checked out, or has an unsupported version. A malformed target is reported as `malformed` on the target itself, not here. |
 | `claim-liveness`       | An `IN_PROGRESS` claim is orphaned and may be taken over, or its session has no heartbeat file here (another machine, or a cleaned `.locks/`). A claim without a session is normal and not reported. |
-| `unknown-key`          | A frontmatter key the convention does not define. It is kept on every write; v1's `id` and `phase` are named as such. |
-| `unknown-actor`        | An open task's `assignee` or `claimed_by` is not under `actors:` in `config.yml`: a misspelt name, or a roster that is behind. `tasks assign` a listed actor, or add the name. Only with a roster. |
+| `unknown-key`          | A frontmatter key the convention does not define, in a tree whose `config.yml` declares no `custom_fields`: the project's own, kept on every write and carried by the task object as `custom_fields`, or a misspelt field; v1's `id` and `phase` are named as such. Declare the project's keys and the warning becomes a check. |
+| `unknown-actor`        | An open task's `assignee` or `claimed_by`, or the actor its wait names, is not under `actors:` in `config.yml`: a misspelt name, or a roster that is behind. `tasks assign` a listed actor, or add the name. Only with a roster. |
 | `project-unavailable`  | A project listed in `config.yml` is not checked out, leads to no tree, or is a v1 or unsupported-version tree. |
 | `duplicate-project`    | Two aliases in `config.yml` lead to the same tree, which is then listed once under each. Drop one alias. |
 | `docs-missing`         | A documentation location under `docs:` in `config.yml` does not exist on this machine: a sibling repository not checked out here, or an entry that went stale when the documentation moved. Check it out, or fix the path. |
+| `rule-missing`         | The `rule` of an event under `events:` in `config.yml` names a file that does not exist on this machine. Write it, or fix the path. |
+| `unknown-event`        | An open task waits for an event `events:` no longer lists. It goes on waiting: end the wait with `tasks unwait`, or list the event again. |
+| `stray-wait`           | A task that is being worked, or is resolved (an archived one included), carries a `waits` line: a hand edit, since no command leaves one there. Remove the line from its `task.md`. |
+| `hooks-outdated`       | `.claude/settings.json` holds tasks hooks an older version wrote, which carried their logic in the line. `tasks hooks install --force` replaces them once; the hooks this version writes need no refreshing. |
+| `skill-outdated`       | The skill in `.claude/skills/tasks` was installed by an older version and differs from the one this version ships. `tasks skill install --force` refreshes it. |
+| `cli-outdated`         | The skill in `.claude/skills/tasks` was installed by a newer version than this CLI. Upgrade `tasks`. |
 | `resolved-unarchived`  | Resolved subtrees older than `archive_resolved_after_days` are still live; one finding with the count and the roots `tasks archive --resolved-before` would archive, and the roots it would skip because open tasks reference them, named apart. Nothing due: no finding. |
 | `index-stale`          | `index.md` no longer matches the tree. Regenerate it with `tasks reindex` or `--fix`.                     |
 
@@ -99,7 +106,8 @@ tasks validate --fix --json
 - `ok` is `false` if and only if a finding has error severity.
 - `checked` counts the manifests examined: live and archived, parsed or not.
 - `task` is `null` for a finding about the tree rather than one task
-  (`project-unavailable`, `duplicate-project`, `docs-missing`, `resolved-unarchived`,
+  (`project-unavailable`, `duplicate-project`, `docs-missing`, `rule-missing`, `hooks-outdated`,
+  `skill-outdated`, `cli-outdated`, `resolved-unarchived`,
   `index-stale`, and a `malformed` `task.md` lying directly in `.tasks/`).
 
 ## Fixing what `--fix` cannot

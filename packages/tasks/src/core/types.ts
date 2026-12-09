@@ -162,13 +162,43 @@ export interface ActorEntry {
   description: string | null;
 }
 
+/** One entry of the events a tree declares under `events:`. */
+export interface EventEntry {
+  /** The one-line description, or `null` for a bare name. */
+  description: string | null;
+  /** Where the local rule is written, relative to the project root. */
+  rule: string | null;
+  /**
+   * The project's command that tells whether the event has happened; an
+   * event that has one is a checked event. Only `tasks events check` runs
+   * it, and the session-start hook (`tasks hooks run SessionStart`) for the
+   * same report, unless given `--no-check`.
+   */
+  check: string | null;
+}
+
 /* ------------------------------------------------------------------------ */
 /* The manifest                                                             */
 /* ------------------------------------------------------------------------ */
 
 /**
- * The ten fields of `task.md`, in canonical order. Timestamps are ISO 8601
- * UTC at second precision with a `Z` suffix, kept as strings end to end.
+ * What a task waits for outside the tree: `waits` of `task.md`, a field of
+ * a tree that declares `events:` only. The wait says nothing about who may
+ * write to the task.
+ */
+export interface Wait {
+  /** The event, by the name the tree declares it under. */
+  for: string;
+  /** The actor expected to make the event happen, or `null`. */
+  by: string | null;
+  /** When the wait was set. */
+  since: string;
+}
+
+/**
+ * The fields of `task.md`, in canonical order: the ten every tree has, and
+ * `waits` where the tree declares `events:`. Timestamps are ISO 8601 UTC at
+ * second precision with a `Z` suffix, kept as strings end to end.
  */
 export interface Frontmatter {
   status: Status;
@@ -181,8 +211,21 @@ export interface Frontmatter {
   claimed_session: string | null;
   created: string;
   updated: string;
+  /**
+   * The eleventh field, defined only in a tree that declares `events:`:
+   * `null` there when the task waits for nothing, and `undefined` in a tree
+   * without the key, where the name `waits` is one of the project's own.
+   */
+  waits?: Wait | null;
 }
 
+/** The name of the field a tree that declares `events:` adds. */
+export const WAITS_KEY = "waits";
+
+/**
+ * The ten fields every tree has, in canonical order. `waits` is not among
+ * them: it is a field only where the tree declares `events:`.
+ */
 export const FRONTMATTER_KEYS: readonly (keyof Frontmatter)[] = [
   "status",
   "priority",
@@ -226,6 +269,11 @@ export type GateReason = (typeof GATE_REASONS)[number];
  */
 export interface ResolvedRef {
   ref: string;
+  /**
+   * The target as the command line names it: `alias:path` for a listed
+   * project, bare for the local tree; `null` when no alias names its tree.
+   */
+  task: string | null;
   project: string | null;
   /** The target id inside its own tree. */
   id: string;
@@ -239,6 +287,8 @@ export interface ResolvedRef {
 /** An unsatisfied reference as the JSON `blocked_by` list carries it. */
 export interface BlockedByJson {
   ref: string;
+  /** The target as the command line names it, or `null`. */
+  task: string | null;
   reason: GateReason;
   status: Status | null;
 }
@@ -262,6 +312,21 @@ export interface FinishGate {
 
 export type Liveness = "live" | "orphaned" | "unknown";
 
+/**
+ * How a task is the calling actor's: a claim of this session (or one
+ * without a session when the caller has none), the actor's claim whose
+ * session is gone, the actor's claim held elsewhere (another live session,
+ * or unknown liveness), an open task assigned to the actor and not claimed
+ * by them, or an open task they neither claim nor are assigned whose wait
+ * names them: a step expected of them, whoever may write to the task.
+ */
+export type Yours =
+  | "this-session"
+  | "orphaned"
+  | "elsewhere"
+  | "inbox"
+  | "expected";
+
 export interface ClaimLiveness {
   liveness: Liveness;
   /** Last heartbeat of the claimant's session, or `null` when none exists. */
@@ -281,8 +346,9 @@ export interface Identity {
 /* ------------------------------------------------------------------------ */
 
 /**
- * The one word an overview says, in precedence order. `held`, `waiting`,
- * `assigned`, `blocked` and `open` carry their object in a separate field.
+ * The one word an overview says, in precedence order. `held`, `pending`,
+ * `waiting`, `assigned`, `blocked` and `open` carry their object in a
+ * separate field.
  */
 export const SITUATIONS = [
   "done",
@@ -291,6 +357,7 @@ export const SITUATIONS = [
   "parked",
   "backlog",
   "held",
+  "pending",
   "waiting",
   "assigned",
   "blocked",
@@ -331,6 +398,8 @@ export interface Derived {
   liveness: Liveness | null;
   /** `IN_PROGRESS` with a session only; `null` otherwise. */
   last_seen: string | null;
+  /** How the task is the calling actor's, or `null`. */
+  yours: Yours | null;
   last_entry: LastEntryJson | null;
 }
 
@@ -367,11 +436,79 @@ export interface TaskJson extends Frontmatter {
   /** The alias of the task's tree, or `null` for the local tree. */
   project: string | null;
   title: string;
+  /**
+   * The wait of a task that has one, in a tree that declares `events:`.
+   * Absent otherwise, so a tree without waits keeps the shape it had.
+   */
+  waits?: Wait;
+  /**
+   * The manifest's keys the convention does not define — the project's own —
+   * as read, in read order. Absent when there are none, so a tree without
+   * keys of its own keeps the shape it had.
+   */
+  custom_fields?: Record<string, unknown>;
   /** Absolute path of the task directory. */
   path: string;
 }
 
 export type TaskWithDerivedJson = TaskJson & Derived;
+
+/**
+ * The keys of a task object, in the order `toTaskJson` writes them;
+ * `waits` only on a task that has a wait, `custom_fields` only when the
+ * manifest has keys of its own.
+ */
+export const TASK_JSON_KEYS: readonly (keyof TaskJson)[] = [
+  "id",
+  "name",
+  "parent",
+  "project",
+  "title",
+  ...FRONTMATTER_KEYS,
+  "waits",
+  "custom_fields",
+  "path",
+];
+
+/** The derived conditions, in the order a task object carries them. */
+export const DERIVED_KEYS: readonly (keyof Derived)[] = [
+  "situation",
+  "blocked_by",
+  "ready",
+  "effective_priority",
+  "held_by",
+  "started",
+  "children",
+  "active",
+  "waiting_for",
+  "closable",
+  "liveness",
+  "last_seen",
+  "yours",
+  "last_entry",
+];
+
+/** Every key of a task object with its conditions: what `--fields` names. */
+export const TASK_OBJECT_KEYS: readonly string[] = [
+  ...TASK_JSON_KEYS,
+  ...DERIVED_KEYS,
+];
+
+/** What a notice is about: which part of a project's setup is out of step. */
+export type NoticeKind = "hooks-outdated" | "skill-outdated" | "cli-outdated";
+
+/**
+ * A notice: something the setup of this CLI in the project needs from a
+ * person. It stops nothing and changes no other key of the document that
+ * carries it.
+ */
+export interface NoticeJson {
+  kind: NoticeKind;
+  /** What is out of step, and what brings it back, in a sentence or two. */
+  message: string;
+  /** The command that does it, as a person types it. */
+  command: string;
+}
 
 export interface MalformedJson {
   path: string;
@@ -395,6 +532,11 @@ export interface CollectionJson<T = TaskWithDerivedJson> {
   malformed: MalformedJson[];
   /** Listed projects left out because they could not be read. */
   unavailable: UnavailableProjectJson[];
+  /**
+   * `mine` only, and only when there is one: what the project's setup of
+   * this CLI needs from a person (hooks or a skill an older version wrote).
+   */
+  notices?: NoticeJson[];
 }
 
 /** One row of `actors`: a listed actor, or one that an open task names. */
@@ -419,6 +561,12 @@ export interface ActorJson {
   claimed: number;
   /** Open tasks the actor must act on: `assignee`. */
   assigned: number;
+  /**
+   * Whether the tree names the actor among its `owners`. Present on every
+   * row of a tree that names owners, and absent in one that names none, so
+   * such a tree keeps the shape it had.
+   */
+  owner?: boolean;
 }
 
 export interface ActorsJson {
@@ -430,6 +578,135 @@ export interface ActorsJson {
   /** Listed actors in configured order, then the others by name. */
   actors: ActorJson[];
   unavailable: UnavailableProjectJson[];
+  /**
+   * The manifests of the spanned trees that could not be read, as the
+   * collection object lists them: a task among them may count for an actor.
+   * Present only when there is one, so a readable tree keeps its shape.
+   */
+  malformed?: MalformedJson[];
+}
+
+/** One open task that waits for an event, as `events` lists it. */
+export interface EventWaitJson {
+  /** The waiting task, as the command line names it. */
+  id: string;
+  title: string;
+  /** `pending`, or the situation that comes before it (`parked`, `held`). */
+  situation: Situation;
+  /** The actor the wait names, or `null`. */
+  by: string | null;
+  /** When the wait was set. */
+  since: string;
+}
+
+/** One row of `events`: a declared event, or one a task still waits for. */
+export interface EventJson {
+  event: string;
+  /** Whether `config.yml` lists it; a wait may outlive its entry. */
+  listed: boolean;
+  /** The event's line, or `null`. */
+  description: string | null;
+  /**
+   * Where the rule is written, as configured, and whether that path exists
+   * on this machine; `null` for an event without one.
+   */
+  rule: { path: string; present: boolean } | null;
+  /** The event has a check: `tasks events check` asks the project. */
+  checked: boolean;
+  /** The open tasks that wait for it, oldest wait first. */
+  waiting: EventWaitJson[];
+}
+
+/**
+ * The event a task waits for, as `show` and `resume` report it beside the
+ * wait: what the tree says of it, without the other tasks that wait.
+ */
+export type AwaitedEventJson = Omit<EventJson, "waiting">;
+
+export interface EventsJson {
+  /** Whether the tree's `config.yml` has the `events:` key at all. */
+  declared: boolean;
+  /** Declared events in configured order, then the unlisted ones by name. */
+  events: EventJson[];
+  /**
+   * The local manifests that could not be read, whose waits are unknown;
+   * empty in a tree that declares no events.
+   */
+  malformed: MalformedJson[];
+}
+
+/** Why a check concluded nothing: how the project's command failed. */
+export interface CheckFailureJson {
+  /**
+   * `exit`: the command ended with a code other than zero; `signal`: a
+   * signal ended it; `timeout`: it ran past its time; `output`: a line of
+   * its output is no result of a waiting task, or it wrote too much;
+   * `spawn`: it could not be started.
+   */
+  reason: "exit" | "signal" | "timeout" | "output" | "spawn";
+  /** The exit code, for `exit`; else `null`. */
+  exit: number | null;
+  /**
+   * What went wrong, in a few words that follow "the check failed:":
+   * `exit code 3`, `ran past its 20 seconds and was stopped`.
+   */
+  message: string;
+  /** What the command wrote to standard error, trimmed. */
+  stderr: string;
+}
+
+/** One run of an event's check: when, and whether it concluded anything. */
+export interface CheckRunJson {
+  /** When the command ran. */
+  ran: string;
+  /** `false` when this is the result kept from an earlier run (`--every`). */
+  fresh: boolean;
+  /** `null` when the check ran to its end and its output was understood. */
+  failure: CheckFailureJson | null;
+}
+
+/** One open wait in the report of `events check`. */
+export interface CheckWaitJson extends EventWaitJson {
+  /**
+   * `true`: the check reported that the event has happened for this task;
+   * `false`: the check ran and did not report it; `null`: nothing was
+   * concluded, the event has no check or its check failed.
+   */
+  happened: boolean | null;
+  /** What the check printed for the task, or `null`. */
+  evidence: string | null;
+}
+
+/**
+ * One event of the report of `events check`: a row of the events object, with the
+ * run its report rests on and, for each waiting task, what that run said.
+ */
+export interface CheckEventJson extends Omit<EventJson, "waiting"> {
+  /**
+   * The run of the event's check this report rests on; `null` when nothing
+   * checked the event: it has no check, or no task waits for it.
+   */
+  check: CheckRunJson | null;
+  /** The open tasks that wait for the event, oldest wait first. */
+  waiting: CheckWaitJson[];
+}
+
+export interface CheckJson {
+  /** Whether the tree's `config.yml` has the `events:` key at all. */
+  declared: boolean;
+  /**
+   * The events open tasks wait for, declared ones first in their order; the
+   * events the command line named, when it named any.
+   */
+  events: CheckEventJson[];
+  /** Waits whose event a check reported as happened. */
+  happened: number;
+  /** Waits still open: every other one. */
+  open: number;
+  /** Checks that failed and concluded nothing. */
+  failed: number;
+  /** As in the events object: manifests whose waits are unknown. */
+  malformed: MalformedJson[];
 }
 
 /* ------------------------------------------------------------------------ */
@@ -451,6 +728,7 @@ export const FINDING_KINDS = [
   "archived-path-conflict",
   "duplicate-id",
   "log-conflict-markers",
+  "undeclared-key",
   "paused-without-state",
   "todo-with-state",
   "unsatisfiable-ref",
@@ -460,6 +738,12 @@ export const FINDING_KINDS = [
   "project-unavailable",
   "duplicate-project",
   "docs-missing",
+  "rule-missing",
+  "unknown-event",
+  "stray-wait",
+  "hooks-outdated",
+  "skill-outdated",
+  "cli-outdated",
   "resolved-unarchived",
   "index-stale",
 ] as const;
@@ -600,6 +884,8 @@ export const TRANSITION_COMMANDS = [
   "assign",
   "unassign",
   "priority",
+  "wait",
+  "unwait",
 ] as const;
 
 export type TransitionCommand = (typeof TRANSITION_COMMANDS)[number];

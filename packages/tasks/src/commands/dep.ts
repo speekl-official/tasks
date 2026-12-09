@@ -3,12 +3,19 @@ import { Command } from "commander";
 import type { CommandContext } from "../context.js";
 import { openContext } from "../context.js";
 import type { Authorization } from "../core/archive.js";
-import { addressTree, authorize, derivedTaskJson } from "../core/archive.js";
+import {
+  acceptedId,
+  acceptedTask,
+  addressTree,
+  authorize,
+  derivedTaskJson,
+  resolveIn,
+} from "../core/archive.js";
 import { projectPathOf } from "../core/config.js";
 import { splitTaskArgument } from "../core/ids.js";
 import { withMutation } from "../core/mutate.js";
 import type { LoadedTree } from "../core/projects.js";
-import { resolveTaskArg, resolveTaskId, writeTask } from "../core/tree.js";
+import { findTask, resolveTaskId, writeTask } from "../core/tree.js";
 import type { GateField, ResolvedRef } from "../core/types.js";
 import {
   appendLogEntry,
@@ -17,7 +24,14 @@ import {
   passedOverLine,
 } from "../core/workspace.js";
 import { TaskError, isTaskError } from "../errors.js";
-import { emitJson, renderDepList, ui, writeOut } from "../output.js";
+import {
+  emitJson,
+  emitTaskJson,
+  renderDepList,
+  ui,
+  writeOut,
+} from "../output.js";
+import { FIELDS_FLAG, FIELDS_HELP } from "./options.js";
 
 /** What distinguishes `dep` from `after`: the field and how to speak of it. */
 interface GateSpec {
@@ -66,23 +80,62 @@ interface ListOptions {
 
 type EditAction = "add" | "rm";
 
+/** A reference argument as resolved when the command was accepted. */
+interface AcceptedRef {
+  /** The tree the argument names. */
+  load: LoadedTree;
+  /** The id it resolved to there. */
+  id: string;
+}
+
 /**
- * The stored form of a reference argument. It resolves like a task argument
- * — an alias prefix names a listed project, a bare path the local tree, and
- * the path is an exact id or an unambiguous suffix within that tree — and is
- * then written as `holder` must store it.
+ * A reference argument resolved like a task argument — an alias prefix names
+ * a listed project, a bare path the local tree, and the path is an exact id
+ * or an unambiguous suffix within that tree — once, when the command is
+ * accepted, before it waits for the lock: the tree that changes meanwhile
+ * never has the suffix rule applied to it again.
  */
-async function storedForm(
+async function acceptRef(
   context: CommandContext,
   holder: LoadedTree,
   arg: string,
-): Promise<string> {
+): Promise<AcceptedRef> {
   const { load, path } = await addressTree(context, arg, "reference");
-  // The holder's own tree is read as of the lock the edit runs under.
+  const target = context.projects.latest(
+    load.key === holder.key ? holder : load,
+  );
+  const id = resolveTaskId(target.tree, path, {
+    qualify: (value) => context.projects.qualifyArgument(target, value),
+  });
+  return { load: target, id };
+}
+
+/**
+ * An accepted reference as `holder` must store it, and as the command line
+ * names it (what `list` prints). The holder's own tree is read as of the
+ * lock the edit runs under; `live` asks for the task to be there still, at
+ * exactly that id.
+ */
+function resolvedForm(
+  context: CommandContext,
+  holder: LoadedTree,
+  accepted: AcceptedRef,
+  options: { live?: boolean } = {},
+): { stored: string; name: string } {
   const target =
-    load.key === holder.key ? holder : context.projects.latest(load);
-  const id = resolveTaskId(target.tree, path);
-  return context.projects.storedReference(holder, target, id);
+    accepted.load.key === holder.key
+      ? holder
+      : context.projects.latest(accepted.load);
+  const qualify = (value: string) => context.projects.qualify(target, value);
+  if (options.live === true && !target.tree.malformedById.has(accepted.id)) {
+    findTask(target.tree, accepted.id, (value) =>
+      context.projects.qualifyArgument(target, value),
+    );
+  }
+  return {
+    stored: context.projects.storedReference(holder, target, accepted.id),
+    name: qualify(accepted.id),
+  };
 }
 
 /**
@@ -118,30 +171,44 @@ async function literalForm(
 }
 
 /**
- * The entry of `stored` that `arg` names for removal: the argument exactly as
- * stored (how `list` prints it), else what it resolves to like `add`, else —
- * when its target no longer resolves — the argument taken as a full id.
+ * The entry of `stored` that `arg` names for removal, in this order: what it
+ * resolves to like `add` (the form `list` prints), matched by the target it
+ * names so a stored path spelt another way is found too; the argument
+ * exactly as stored, for a reference that resolves to nothing; else — when
+ * its target is gone — the argument taken as a full id. Resolution comes
+ * first because `list` prints the caller's names: in a listed project's
+ * task, a bare `x` stored there is that project's `x`, while the caller's
+ * bare `x` is the local tree's.
  */
 async function storedEntry(
   context: CommandContext,
   holder: LoadedTree,
   stored: readonly string[],
   arg: string,
+  accepted: AcceptedRef | Error,
 ): Promise<string | null> {
-  if (stored.includes(arg)) return arg;
-
   let knownId: string | null = null;
   try {
-    const form = await storedForm(context, holder, arg);
+    if (accepted instanceof Error) throw accepted;
+    const { stored: form, name } = resolvedForm(context, holder, accepted);
     if (stored.includes(form)) return form;
+    for (const entry of stored) {
+      if ((await context.gates.resolveRef(holder, entry)).task === name) {
+        return entry;
+      }
+    }
   } catch (err) {
-    if (!isTaskError(err) || err.code !== "NOT_FOUND") throw err;
+    if (!isTaskError(err)) throw err;
+    // An ambiguous suffix that is also stored verbatim means the stored one.
+    if (err.code === "USAGE" && stored.includes(arg)) return arg;
+    if (err.code !== "NOT_FOUND") throw err;
     // An archived target is named in full by the error.
     const details = err.details ?? {};
     if (details.archived === true && typeof details.id === "string") {
       knownId = details.id;
     }
   }
+  if (stored.includes(arg)) return arg;
 
   const literal = await literalForm(context, holder, arg, knownId);
   return literal !== null && stored.includes(literal) ? literal : null;
@@ -190,20 +257,42 @@ async function editGate(
 ): Promise<void> {
   const context = await openContext(command);
   const { load, path } = await addressTree(context, taskArg);
+  // The task and every reference, resolved once, here; the lock looks them
+  // up by the ids they resolved to.
+  const id = acceptedId(context, load, path);
+  const holder = context.projects.latest(load);
+  const accepted: (AcceptedRef | Error)[] = [];
+  for (const arg of refArgs) {
+    if (action === "add") {
+      accepted.push(await acceptRef(context, holder, arg));
+      continue;
+    }
+    // A reference that resolves to nothing may still be stored as typed:
+    // the refusal is weighed against the field under the lock.
+    try {
+      accepted.push(await acceptRef(context, holder, arg));
+    } catch (err) {
+      if (!isTaskError(err)) throw err;
+      accepted.push(err);
+    }
+  }
 
   const outcome = await withMutation(
     context,
     load,
     async (fresh): Promise<EditOutcome> => {
-      const task = resolveTaskArg(fresh.tree, path);
+      const task = acceptedTask(context, fresh.load, id);
       const shown = context.projects.qualify(fresh.load, task.id);
       const current = task.frontmatter[spec.field];
       const changed: string[] = [];
       const unchanged: string[] = [];
 
       if (action === "add") {
-        for (const arg of refArgs) {
-          const stored = await storedForm(context, fresh.load, arg);
+        for (const ref of accepted) {
+          if (ref instanceof Error) throw ref;
+          const { stored } = resolvedForm(context, fresh.load, ref, {
+            live: true,
+          });
           // Adding what is there is no change: the edit is idempotent.
           if (current.includes(stored) || changed.includes(stored)) {
             if (!unchanged.includes(stored)) unchanged.push(stored);
@@ -222,8 +311,14 @@ async function editGate(
           );
         }
       } else {
-        for (const arg of refArgs) {
-          const stored = await storedEntry(context, fresh.load, current, arg);
+        for (const [index, arg] of refArgs.entries()) {
+          const stored = await storedEntry(
+            context,
+            fresh.load,
+            current,
+            arg,
+            accepted[index]!,
+          );
           if (stored === null) {
             throw TaskError.notFound(
               `${shown} ${spec.negated} ${arg}; it ${spec.verb} ${current.length === 0 ? "nothing" : current.join(", ")}.`,
@@ -247,7 +342,7 @@ async function editGate(
         fresh.tree,
         task,
         context.identity,
-        { force: options.force, label: shown },
+        { force: options.force, label: shown, command: spec.name },
       );
       const frontmatter = { ...task.frontmatter, updated: fresh.now };
       frontmatter[spec.field] = refs;
@@ -265,7 +360,7 @@ async function editGate(
 
   const json = await derivedTaskJson(context, load, outcome.id);
   if (context.json) {
-    emitJson(json);
+    emitTaskJson(context, json);
     return;
   }
 
@@ -315,7 +410,7 @@ async function listGate(
 ): Promise<void> {
   const context = await openContext(command);
   const { load, path } = await addressTree(context, taskArg);
-  const task = resolveTaskArg(load.tree, path);
+  const task = resolveIn(context, load, path);
   // Each list is judged by its own gate: a CANCELLED task satisfies
   // finishes_after, never depends_on.
   const refs: ResolvedRef[] =
@@ -362,6 +457,7 @@ function gateCommand(spec: GateSpec): Command {
       "override authorization (another session's live claim, an assignee); logged",
     )
     .option("--json", "emit machine-readable JSON")
+    .option(FIELDS_FLAG, FIELDS_HELP)
     .action(
       (task: string, refs: string[], options: EditOptions, command: Command) =>
         editGate(spec, "add", task, refs, options, command),
@@ -370,7 +466,7 @@ function gateCommand(spec: GateSpec): Command {
   group
     .command("rm")
     .description(
-      "remove references from the task, named as stored or as for add",
+      "remove references from the task, named as dep list prints them (as for add) or as stored",
     )
     .argument("<task>", "the task to edit")
     .argument("<refs...>", "the references to remove")
@@ -379,6 +475,7 @@ function gateCommand(spec: GateSpec): Command {
       "override authorization (another session's live claim, an assignee); logged",
     )
     .option("--json", "emit machine-readable JSON")
+    .option(FIELDS_FLAG, FIELDS_HELP)
     .action(
       (task: string, refs: string[], options: EditOptions, command: Command) =>
         editGate(spec, "rm", task, refs, options, command),

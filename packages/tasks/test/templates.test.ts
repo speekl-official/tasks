@@ -36,9 +36,27 @@ describe("configTemplate", () => {
       },
       agent: { type: "agent", description: "the coding agent" },
     });
+    expect(detected.config.owners).toEqual(["alice"]);
     expect({ ...detected.config.docs }).toEqual({
       engineering: "docs/engineering",
     });
+    expect({ ...detected.config.events }).toEqual({
+      landing: {
+        description:
+          "alice commits and opens the pull request; over when it is merged",
+        rule: null,
+        check: null,
+      },
+      answer: {
+        description: "alice answers outside the tree; quoted in the message",
+        rule: "docs/tasks-rules.md",
+        check: null,
+      },
+    });
+    expect(detected.config.customFields).toEqual([
+      "review_ticket",
+      "estimate_days",
+    ]);
     expect({ ...detected.config.projects }).toEqual({ backend: "../backend" });
   });
 
@@ -51,6 +69,9 @@ describe("configTemplate", () => {
       kind: "v2",
       config: defaultConfig(),
     });
+
+    // The example owner is the person of that roster.
+    expect(proposed).toContain("\n# owners: [ada]\n");
 
     const live = configTemplate({ actors: defaultRoster("ada"), live: true });
     expect(live).toContain("\nactors:\n  ada:\n  agent: the coding agent\n");
@@ -109,12 +130,29 @@ describe("readmeTemplate", () => {
       "tasks mine",
       "tasks resume <task>",
       "tasks ready --json",
-      "tasks claim --next --session <token>",
-      "tasks state <task> < state.md",
-      'tasks pause <task> -m "',
-      'tasks done <task> -m "',
+      "tasks claim --next",
+      "tasks state <task> --session <token> < state.md",
+      'tasks pause <task> --session <token> -m "',
+      'tasks done <task> --session <token> -m "',
     ]) {
       expect(readme).toContain(command);
+    }
+  });
+
+  it("puts the name and the session token on every command of the loop", () => {
+    const block = readme
+      .split("## For an agent starting work")[1]!
+      .split("```sh\n")[1]!
+      .split("```")[0]!;
+    const commands = block
+      .split("\n")
+      .filter((line) => line !== "" && !line.startsWith("#"));
+    expect(commands).toHaveLength(7);
+    // One with a token and the next without would be refused the task the
+    // first claimed: the block has to hold line by line.
+    for (const command of commands) {
+      expect(command).toMatch(/^TASKS_ACTOR=<name> tasks /);
+      expect(command).toContain(" --session <token>");
     }
   });
 

@@ -6,7 +6,9 @@ import { hasRoster, isListed, listedActors } from "./actors.js";
 import { openReferrersOutside, resolvedRoots } from "./archive.js";
 import type { DerivedTask } from "./derive.js";
 import { docsDir, docsLocations } from "./docs.js";
-import { errnoCode, isDirectory, mapBatched } from "./fs-utils.js";
+import { ruleFile } from "./events.js";
+import { setupNotices } from "./notices.js";
+import { errnoCode, isDirectory, mapBatched, pathExists } from "./fs-utils.js";
 import { GATE_FIELDS, UNSATISFIABLE_REASONS } from "./gates.js";
 import {
   ancestorPaths,
@@ -88,6 +90,7 @@ const SEVERITY: Record<FindingKind, FindingSeverity> = {
   "archived-path-conflict": "error",
   "duplicate-id": "error",
   "log-conflict-markers": "error",
+  "undeclared-key": "error",
   "paused-without-state": "warning",
   "todo-with-state": "warning",
   "unsatisfiable-ref": "warning",
@@ -97,6 +100,12 @@ const SEVERITY: Record<FindingKind, FindingSeverity> = {
   "project-unavailable": "warning",
   "duplicate-project": "warning",
   "docs-missing": "warning",
+  "rule-missing": "warning",
+  "unknown-event": "warning",
+  "stray-wait": "warning",
+  "hooks-outdated": "warning",
+  "skill-outdated": "warning",
+  "cli-outdated": "warning",
   "resolved-unarchived": "warning",
   "index-stale": "warning",
 };
@@ -155,6 +164,8 @@ export async function validateTree(
     ...(await archiveFindings(context, load)),
     ...(await projectFindings(context)),
     ...(await docsFindings(tree)),
+    ...(await waitFindings(tree)),
+    ...(await setupFindings(tree)),
     ...(await indexFindings(context, load)),
   ];
 
@@ -224,6 +235,10 @@ async function deriveForIndex(
  */
 function manifestFindings(tree: Tree): FindingJson[] {
   const out: FindingJson[] = [];
+  // The project's own keys, once declared: a key outside them is an error,
+  // a declared one is no finding; undeclared, every undefined key is a
+  // warning, since nothing tells a project's key from a misspelt field.
+  const declared = tree.config.customFields;
   for (const entry of [...tree.malformed, ...tree.archivedMalformed]) {
     out.push(malformedFinding(tree, entry));
   }
@@ -250,12 +265,20 @@ function manifestFindings(tree: Tree): FindingJson[] {
     }
 
     for (const [key] of task.extra) {
+      if (declared.includes(key)) continue;
+      const kept = `it is kept as it is on every write${V1_KEY_HINTS.get(key) ?? ""}`;
       out.push(
-        finding(
-          "unknown-key",
-          task.id,
-          `${where}frontmatter key ${JSON.stringify(key)} is not defined by .tasks v2; it is kept as it is on every write${V1_KEY_HINTS.get(key) ?? ""}`,
-        ),
+        declared.length === 0
+          ? finding(
+              "unknown-key",
+              task.id,
+              `${where}frontmatter key ${JSON.stringify(key)} is not defined by .tasks v2; ${kept}`,
+            )
+          : finding(
+              "undeclared-key",
+              task.id,
+              `${where}frontmatter key ${JSON.stringify(key)} is not among the custom_fields config.yml declares (${declared.join(", ")}); ${kept}`,
+            ),
       );
     }
   }
@@ -839,6 +862,94 @@ async function docsFindings(tree: Tree): Promise<FindingJson[]> {
         `docs ${location.name} (${location.path}) does not exist here: ${docsDir(tree, location.path)} is absent, so it is not checked out on this machine or the entry is stale`,
       ),
     );
+}
+
+/**
+ * The setup of this CLI in the project, where it is out of step with the
+ * CLI: hooks or a skill an older version wrote, or a skill a newer one
+ * wrote. The same notices `mine` carries, as findings of the project.
+ */
+async function setupFindings(tree: Tree): Promise<FindingJson[]> {
+  return (await setupNotices(tree.project.root)).map((notice) =>
+    finding(notice.kind, null, notice.message),
+  );
+}
+
+/**
+ * What a tree that declares events gets wrong about them: a rule that names
+ * a file absent here; an open task that waits for an event the list no
+ * longer has (it goes on waiting, and someone should know); a wait that
+ * names an actor the roster lacks; and a wait on a task that cannot wait, a
+ * claimed or a resolved one, which only a hand edit produces. A tree without
+ * the key has no waits to judge: `waits` there is a key of the project's own.
+ */
+async function waitFindings(tree: Tree): Promise<FindingJson[]> {
+  const events = tree.config.events;
+  if (events === null) return [];
+  const out: FindingJson[] = [];
+
+  for (const [name, entry] of Object.entries(events)) {
+    if (entry.rule === null) continue;
+    if (await pathExists(ruleFile(tree, entry.rule))) continue;
+    out.push(
+      finding(
+        "rule-missing",
+        null,
+        `event ${name} names its rule as ${entry.rule}, which does not exist here: ${ruleFile(tree, entry.rule)} is absent, so it is not on this machine or the entry is stale`,
+      ),
+    );
+  }
+
+  const names = Object.keys(events);
+  const declared =
+    names.length === 0 ? "it lists none" : `it lists ${names.join(", ")}`;
+  const roster = hasRoster(tree.config)
+    ? listedActors(tree.config).join(", ")
+    : null;
+  // An archived task is resolved: a wait on it is stray, and nothing more
+  // of it is judged here.
+  for (const task of [...tree.tasks, ...tree.archived]) {
+    const wait = task.frontmatter.waits;
+    if (!wait) continue;
+    const status = task.frontmatter.status;
+    if (!isOpenTask(task) || status === "IN_PROGRESS") {
+      const why = isOpenTask(task)
+        ? "a task that is being worked waits for nothing; its next pause would leave it waiting"
+        : "a resolved task waits for nothing";
+      out.push(
+        finding(
+          "stray-wait",
+          task.id,
+          `${archivedPrefix(tree, task)}is ${status} and carries a wait for ${wait.for}: ${why}. Remove the waits line from its task.md`,
+        ),
+      );
+      continue;
+    }
+    if (task.archived) continue;
+    if (!Object.hasOwn(events, wait.for)) {
+      out.push(
+        finding(
+          "unknown-event",
+          task.id,
+          `waits for ${wait.for}, which config.yml does not list under events: (${declared}); it goes on waiting until someone ends the wait (\`tasks unwait\`) or the event is listed again`,
+        ),
+      );
+    }
+    if (
+      roster !== null &&
+      wait.by !== null &&
+      !isListed(tree.config, wait.by)
+    ) {
+      out.push(
+        finding(
+          "unknown-actor",
+          task.id,
+          `waits for ${wait.for} on ${wait.by}, who is not listed under actors: in config.yml (${roster}); \`tasks wait\` it again with a listed actor, or add the name there`,
+        ),
+      );
+    }
+  }
+  return out;
 }
 
 /**

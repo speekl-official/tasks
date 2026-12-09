@@ -37,11 +37,33 @@ version: 2
 #   alice:
 #   agent: the coding agent
 
+# The owners of this tree: people who may write to any task that no live claim
+# protects, whoever it is assigned to. With an owner listed, a person replans
+# what was given to the agent without --force. Listed actors, persons only.
+# owners: [alice]
+
 # Where the project's documentation lives, by name, as paths relative to this
 # project's root (a path may leave the repository: ../api-docs); an agent
 # brings the listed documentation up to date before done.
 # docs:
 #   engineering: docs/engineering
+
+# The outside events a task may wait for without being handed to anyone: a
+# commit, a merge, a deploy, an answer in chat, a third party's reply. Each
+# event has its rule in one line, or a description with the file the rule is
+# written in and a command of the project that checks it. Declaring the key
+# lets a task wait (tasks pause <task> --until landing --by alice); a CLI
+# older than the key refuses the tree.
+# events:
+#   landing: alice commits and opens the pull request; over when it is merged
+#   answer:
+#     description: alice answers outside the tree; quoted in the message
+#     rule: docs/tasks-rules.md
+
+# The project's own frontmatter keys, beside the ten the convention defines.
+# Once any is listed, validate reports a key outside the list as an error and
+# the listed ones not at all; a task object carries them as custom_fields.
+# custom_fields: [review_ticket, estimate_days]
 
 # Sibling trees by alias, as paths relative to this project's root.
 # projects:
@@ -79,11 +101,29 @@ version: 2
       type: "map of actor → line or null",
       default: "{}",
     },
+    owners: {
+      description:
+        "The people who plan the tree: an owner may write to any task that no live or unknown claim protects, whoever it is assigned to. Persons only, listed under actors when the tree has a roster.",
+      type: "list of actors",
+      default: "[]",
+    },
     docs: {
       description:
         "Where the project's documentation lives, by name, as paths relative to the project root: what an agent brings up to date before done. resume reports the locations, validate warns about an absent one.",
       type: "map of name → relative path",
       default: "{}",
+    },
+    events: {
+      description:
+        "The outside events the tree's tasks may wait for, each with its rule in plain words and, optionally, where the rule is written and a command that checks it. The key declares by being present: without it no task waits.",
+      type: "map of event → line or null, or { description, rule, check }",
+      default: "absent",
+    },
+    custom_fields: {
+      description:
+        "The project's own frontmatter keys, beside the ten the convention defines. Once any is listed, validate reports a key outside the list as an error and a listed one not at all, and set refuses one outside it; without the list an undefined key is a warning. A task object carries them as custom_fields; set and unset write them.",
+      type: "list of key names",
+      default: "[]",
     },
     projects: {
       description:
@@ -191,6 +231,41 @@ and `agent`, or the names given (run as `agent`, the bare form is refused: name 
 person); without the flag the scaffold carries those two names commented out, ready to
 switch on.
 
+### `owners`
+
+```yaml
+owners: [alice]
+```
+
+The people who plan the tree. Without the key, an assigned task that nobody claims is
+written only by its assignee or the assignee of an ancestor — and in a flat tree, where
+tasks sit under groups and not under epics, the person who ran `tasks assign <task> agent`
+is nobody's ancestor: `priority`, `defer`, `unassign`, `done` and `claim` on that task are
+then refused to them, and replanning means `--force` every time.
+
+An owner may do what the assignee of an ancestor may, on every task of the tree: any
+transition, and every other write — `state`, a dependency edit, `move`, `delete`. Three
+things stay as they are:
+
+- **A live claim is protected.** A task claimed by a session that is live, or whose
+  liveness cannot be judged, is written only by its claimant; an owner needs `--force`
+  there like anyone. An orphaned claim protects nothing, from an owner either.
+- **An owner holds nothing.** The key changes who may write and nothing about what is
+  ready: `tasks ready` and `tasks mine` answer the same with and without it, for the owner
+  and for the agent, and a claimed or assigned ancestor still holds its subtree.
+- **An owner is a person.** `owners: [agent]`, or an actor the roster gives `type: agent`,
+  is refused with exit `2`: a task handed to a person stays out of an agent's reach, and an
+  agent among the owners would undo that. The name `agent` is refused whatever type the
+  roster gives it (`agent: { type: person }` included): it is the coding agent's by
+  convention. When the tree has a roster, an owner is one of
+  its actors; a name it lacks is refused the same way.
+
+The owners of the tree that holds the task apply, so a listed project names its own.
+[`tasks actors`](/docs/reference/commands#tasks-actors) marks them, and a refusal names
+them: `… only agent, the assignee of an ancestor or the owner of this tree (alice) may …`.
+A CLI older than this key refuses a tree that carries it, as it refuses any key it does
+not know.
+
 ### `docs`
 
 ```yaml
@@ -217,6 +292,79 @@ clone. The key changes what an agent owes before `done`, not what the CLI allows
 
 Without the key, the protocol's general rule still applies: knowledge that must outlive the
 task goes into the project's documentation, wherever that is.
+
+### `events`
+
+```yaml
+events:
+  landing:
+    description: alice commits and opens the pull request; over when it is merged into main
+    rule: docs/tasks-rules.md
+    check: .tasks/rules/landing.sh
+  answer: alice answers in chat; quoted in the message
+  partner-answer: the partner owes a reply
+```
+
+The outside events this tree's tasks may wait for: a commit, a merge, a deploy, an answer
+given in chat, a third party's reply. The CLI knows none of them. The tree names its own and
+says, in one line each, what counts as the event having happened. Names match
+`^[a-z0-9][a-z0-9-]*$` as they are written, and a name YAML reads as a number (`10`, `001`,
+`1e3`, `0x1f`) is refused, quoted or not: YAML would change its spelling and its place in the
+list. Begin such a name with a letter (`pr-10`); `2fa` is a name like any other. An entry is
+that line, or a mapping:
+
+- `description`: the rule in plain words — who makes the event happen, how it is
+  recognised, what follows.
+- `rule`: where the rule is written at length, as a path relative to the project root; an
+  absolute path is rejected. The CLI shows the path and never reads the file: `tasks show`
+  and `tasks resume` print it on a waiting task with whether it exists here, and
+  `tasks validate` warns `rule-missing` when it does not.
+- `check`: a command of the project that tells whether the event has happened. An event
+  that has one is a checked event; one without is reported by a person or an agent. Only
+  [`tasks events check`](/docs/reference/commands#tasks-events-check) runs it, and the
+  session-start hook for the same report: through the shell, from the
+  project root, with the tasks that wait for the event on standard input as JSON; it prints
+  the id of each task whose event has happened, a tab, and the evidence. It is code of the
+  repository, trusted as its hooks are, and no other command executes it.
+
+Declaring the key is what lets a task wait. A task whose
+[`waits`](/docs/reference/file-format#taskmd) names an event reads
+`pending landing (alice)`, is in nobody's `ready`, and holds its subtree, while everyone
+who could write to it still can: a wait hands the task to nobody.
+
+The key declares by being there. `events:` with every entry commented out is still declared,
+so emptying the list releases no waiting task: a task that waits for an event the list no
+longer has goes on waiting. Removing the key switches waits off, and a `waits` line in a task
+file is then one more key of the project's own. Where the key is declared, `custom_fields`
+may not list `waits`.
+
+A `config.yml` that declares it is read by this version and later only: an earlier one
+refuses a `config.yml` key it does not know, rather than show a waiting task as ready.
+
+### `custom_fields`
+
+```yaml
+custom_fields: [review_ticket, estimate_days]
+```
+
+The frontmatter keys of the project's own that its manifests carry beside the ten the
+convention defines ([file format](/docs/reference/file-format#taskmd)). A name is letters,
+digits, `_` and `-`, starting with a letter or `_`, and not one of the defined fields. The
+CLI never reads meaning into these keys and writes one only when
+[`tasks set` or `tasks unset`](/docs/reference/commands#tasks-set-and-tasks-unset) names it:
+it preserves them on every other write and carries them in the task object as [`custom_fields`](/docs/reference/json-contract#the-task-object), which
+`show` and `resume` print as a `custom fields` block after the fields. The key changes what `tasks validate` says:
+
+- Without it, every key the convention does not define is a warning (`unknown-key`), since
+  the CLI cannot tell a project's key from a misspelt field.
+- Once any is listed, a listed key is not reported, and a key outside the list is an error
+  (`undeclared-key`): a typo, or a list that is behind. `tasks set` then refuses a key
+  outside the list, naming it; `tasks unset` removes any key of the project's own.
+
+`tasks list --where <key>[=<value>]` selects the tasks by these keys, listed or not.
+
+A `config.yml` that lists it is read by this version and later only: 1.0.0 refuses a
+`config.yml` key it does not know.
 
 ### `projects`
 
@@ -264,6 +412,58 @@ not among them is reported on stderr by every command that opens the tree (not u
   `tasks assign <task> agent` reaches the agent either way.
 </Callout>
 
+### Delegating to your agent
+
+A person can let the agent on their machine act as them without saying so each time:
+
+```sh
+git config --global tasks.actor maria
+git config --global tasks.maria.delegate agent
+```
+
+The agent named by `tasks.maria.delegate` — `agent` by convention; add more with `--add` — may
+then write as maria with `--as maria` in the work maria asked of it: the `state.md` of a task
+assigned to maria, a note, a pause. It lists every such write in its reply, so maria can review
+and undo it, and the log heads each one `maria via agent`: after a write the CLI does not log — a
+`state` write, an `edit` of a body — the agent logs what it replaced. The CLI never acts on the
+key; the [agent protocol](/docs/spec/agent-protocol) does.
+
+The grant lives in git config, not in `config.yml`: it is one person's, for the agent on their own
+machine, while a tree's configuration is shared, and every teammate's agent is named `agent` too.
+The key carries maria's name, so the grant is hers alone: where a repository's own `tasks.actor`
+names someone else, only that person's `tasks.<name>.delegate` counts there. A repository can add
+a delegate for maria alone, with the same key and no `--global`.
+
+In Claude Code, also allow these commands in your own settings: `~/.claude/settings.json`, or
+`settings.json` under `CLAUDE_CONFIG_DIR`. Without the rules, auto mode's classifier judges each
+such write on its own and may block it, since the agent writes under your name. A narrow allow
+rule that matches decides a command before the classifier does, apart from the exceptions the
+Claude Code documentation lists:
+
+```json
+{
+  "permissions": {
+    "allow": [
+      "Bash(tasks --as maria *)",
+      "Bash(TASKS_ACTOR=agent tasks --as maria *)"
+    ]
+  }
+}
+```
+
+The rules name `tasks` on `PATH`; a command run through `npx @speekl/tasks` is not one they
+match. The second is for sessions without the [harness hooks](/docs/guides/harness), where the
+agent puts its name before the command: an allow rule does not match past that assignment. It
+names `agent`, the name the skill takes without the hooks; an agent that runs under another name
+needs that name in `tasks.maria.delegate` and in its own rule. Claude Code judges a command
+joined to others by each of its parts, so the agent writes `--as` right after `tasks` and runs
+each such command in a tool call of its own: nothing joined with `;`, `&&` or `|`, a `state` body
+in a heredoc, the check in a separate call. Add the rules yourself: the protocol leaves the
+agent's permissions to you, and no `tasks` command writes them.
+[`tasks hooks install`](/docs/reference/commands#tasks-hooks-install) names those your settings
+lack, with your name in them, and an agent that meets a block names them too. `/permissions` in
+Claude Code lists the rules in effect and the file each comes from.
+
 ## The session
 
 A **session** is one run of an agent. Its token comes from `--session <token>`, else
@@ -280,9 +480,10 @@ it, so nobody else can take it over without `--force`.
 
 An agent uses one token for the whole session, on every command. With the harness
 hooks, `TASKS_SESSION` is exported for it; without them, generate a token once at the
-start (`uuidgen`, `date +%s`, anything matching the pattern; an ISO timestamp's colons do
-not) and pass `--session` to
-every command. See the [agent protocol](/docs/guides/agent-protocol#the-session-token).
+start (`uuidgen`, or anything matching the pattern that no other session can have, which a
+clock reading such as `date +%s` is not: two sessions started in the same second would share
+it) and pass `--session` to every command. See the
+[agent protocol](/docs/guides/agent-protocol#the-session-token).
 
 ## `-C <dir>`
 
@@ -307,5 +508,5 @@ For `tasks init`, `-C` names the directory to scaffold in.
 | ----------------------- | ------------------------------- | ---------------------------------------------------------- |
 | `TASKS_ACTOR`           | every command                   | The actor; with `--as`, the operator recorded behind it. Validated either way. |
 | `TASKS_SESSION`         | every command                   | The session token, when `--session` is not given.          |
-| `VISUAL`, then `EDITOR` | `tasks state --edit`            | The editor to open `state.md` in; a shell command line.    |
+| `VISUAL`, then `EDITOR` | `tasks state --edit`, `tasks edit`, `tasks new --edit` | The editor to open `state.md` or a task's body in; a shell command line. |
 | `TASKS_DEBUG`           | every command                   | When set, an unexpected error (exit `1` without a tasks error code) also prints its stack trace. |

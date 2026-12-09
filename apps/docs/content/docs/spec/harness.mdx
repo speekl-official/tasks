@@ -7,34 +7,72 @@ icon: Plug
 The protocol above becomes automatic when the agent's harness enforces it. With Claude Code hooks
 as the example:
 
-- **Environment.** Export `TASKS_ACTOR` for the agent (`agent`, the conventional name). Claude Code puts no
-  session id in the environment by itself; every hook receives it as the `session_id` field of its
-  JSON input, and the `SessionStart` hook writes `export TASKS_SESSION=<id>` (and `TASKS_ACTOR`) to
-  the file named by `CLAUDE_ENV_FILE`, which Claude Code sources for every later shell command of
-  the session. The agent therefore passes no `--session`; the hooks that run `heartbeat`,
-  `session-check` and `session-end` pass `--session <id>` from their own input. Whether a resumed
-  session keeps its id does not matter: `SessionStart` runs on resume too and exports what it is
-  given.
-- **SessionStart** runs `tasks mine --json` and injects the tasks claimed by this actor with the
-  instruction to `resume` them, and the tasks merely assigned to it as its inbox. Entry needs no
-  kickoff phrase.
-- **PostToolUse** runs `tasks heartbeat --session <id>`, so liveness reflects activity. It fires
-  only when a tool returns, so a long-running command — a ten-minute test run — produces no
-  heartbeat while it runs; this is why `session_timeout_minutes` must stay well above the longest
-  tool call and the default of 30 is not to be lowered.
-- **SessionEnd** runs `tasks session-end --session <id>`, so a session that ends without a
-  `pause` — the person quit, the harness exited after an error — hands its claims to the actor's
-  next session at once; the timeout then matters only for a hard kill that gives the hook no
-  chance to run.
-- **Stop** fires at the end of every turn and runs `tasks session-check --json`; on exit `4` it
-  blocks the stop (exit `2`, or a JSON `decision: block` whose `reason` carries the violations):
-  a turn cannot end with a claimed task that has no resume point. Warnings about an ageing
+- **Environment.** Export `TASKS_ACTOR` for the agent (`agent`, the conventional name). Claude Code
+  names a session to its hooks and shell commands in a variable of its own,
+  `CLAUDE_CODE_SESSION_ID`, never as `TASKS_SESSION`; every hook receives the same id as the
+  `session_id` field of its JSON input, and the `SessionStart` hook writes
+  `export TASKS_SESSION=<id>` (and `TASKS_ACTOR`) to the file named by `CLAUDE_ENV_FILE`, which
+  Claude Code sources for every later shell command of the session. The agent therefore passes no
+  `--session`; each hook's command reads the session from its own input, and does nothing where
+  the input names none. Whether a resumed session keeps its id does not matter: `SessionStart`
+  runs on resume too and exports what it is given.
+- **SessionStart** runs `tasks hooks run SessionStart`, which prints the document of
+  `tasks mine --json`, trimmed to the keys the entry decision reads (`id`, `title`, `yours`,
+  `situation`, `liveness`, `effective_priority`), each task's `last_entry`, where a person's
+  instruction to the agent stands until the claim displaces it, and its `waits`, so that a row
+  whose `yours` is `expected` names its event: the tasks claimed by this actor, which the line
+  above the document says to `resume` without running `mine` again for this tree, and the tasks
+  merely assigned to it as its inbox. Entry needs no kickoff phrase, and the entry's `mine` runs
+  once: the hook runs on every start, resume and compaction, so what it prints stays small; the
+  rest of a task comes with `resume`. A hook installed before `last_entry` joined these keys
+  prints rows without it, and the agent runs `mine` once in its place. After the document the
+  command prints the short report of `tasks events check --every 12h --brief`
+  ([Checks](/docs/spec/cli#checks)): one line for each wait whose event has happened, with the
+  evidence, one for each failed check, the number of waits still open, and nothing where no task
+  waits or the tree declares no `events`. A session start thus pays for what needs action and
+  nothing else, and `--every` keeps it from running a project's commands at every start, resume
+  and compaction, a failed or hanging check included. The line above the document names both
+  commands and the age in effect, so the agent knows the report was made also when it is empty;
+  where `events check` itself cannot be run, or the hook's configuration leaves the checks out,
+  the line says so in its place, and the agent runs `events check` itself. A hook installed
+  before that names `mine` alone, and the agent runs `events check` itself. A check is code of
+  the repository, trusted as its hooks are: this hook is where it runs unasked.
+- **PostToolUse** runs `tasks hooks run PostToolUse`, which leaves the session's heartbeat, so
+  liveness reflects activity. It fires only when a tool returns, so a long-running command — a
+  ten-minute test run — produces no heartbeat while it runs; this is why `session_timeout_minutes`
+  must stay well above the longest tool call and the default of 30 is not to be lowered.
+- **SessionEnd** runs `tasks hooks run SessionEnd`, which marks the session ended, so a session
+  that ends without a `pause` — the person quit, the harness exited after an error — hands its
+  claims to the actor's next session at once; the timeout then matters only for a hard kill that
+  gives the hook no chance to run.
+- **Stop** fires at the end of every turn and runs `tasks hooks run Stop`, which checks this
+  session's claims as `tasks session-check` does. When a task the session claims has no resume
+  point, the command exits `4`, which the hook's line turns into the exit `2` that blocks the stop
+  (with `--json` it prints instead a `decision: block` whose `reason` carries the violations): a
+  turn cannot end with a claimed task that has no resume point. Warnings about an ageing
   `state.md` are shown, not enforced, so turns without progress are not forced to touch the file.
 - **PreCompact** may warn; a hook cannot write the content of a state.
+- **One command for each hook.** What a hook does is best kept in the tooling, not in the hook's
+  line. A command that reads the harness's input and does the event's work (`tasks hooks run
+  <Event>` in the reference implementation) leaves the configured line the same in every
+  release, where a line that carries the logic has to be installed again in every repository
+  whenever it changes. The line then guards one thing, its exit code: a harness may take a code
+  for a refusal (in Claude Code exit `2` keeps a turn from ending; another code with plain
+  output is a non-blocking error on most events, though on some, such as `WorktreeCreate`, any
+  non-zero code fails the action), and a tooling older than the command answers it with a usage
+  error, exit `2` in the reference implementation, so every line ends in success and only the
+  end of a turn turns the command's own signal into the refusal. The command also holds what
+  a session start prints inside what the harness passes on to the agent (ten thousand characters
+  in Claude Code), naming the rows and entries it left out instead of losing them.
+- **Setup that falls behind.** Hooks and instructions written into a repository by one version
+  of the tooling outlive it. The tooling can say so itself where work starts: the reference
+  implementation adds `notices` to the document of `mine` when the hooks or the skill in the
+  repository were written by an older version, or by a newer one than the tooling at hand, each
+  with the command that settles it. It reads this from the repository alone and asks no network
+  which version is the latest.
 - **Worktrees.** A session in a linked git worktree needs nothing of the hooks: discovery starts at
-  the same place in the main checkout ([Discovery](/docs/spec/layout)), so the hooks' `heartbeat`,
-  `session-check` and `session-end` reach the tree where the claim is, not the copy committed on
-  the worktree's branch.
+  the same place in the main checkout ([Discovery](/docs/spec/layout)), so the hooks reach the
+  tree where the claim is, not the copy committed on the worktree's branch.
 - **Sibling repositories.** A session rooted in a tracker repository edits files in the product
   repositories it lists; the tracker's own instructions should require reading each repository's
   rules before editing its files, since a harness loads instructions from the working directory

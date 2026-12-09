@@ -59,6 +59,11 @@ export interface TaskSpec {
   plan?: boolean | string;
   /** The raw content of `log.md`. */
   log?: string;
+  /**
+   * The wait, for a tree that declares `events`: set at `FIXTURE_TIME`
+   * unless `since` says otherwise.
+   */
+  waits?: { for: string; by?: string | null; since?: string };
   /** Unknown frontmatter keys, written in this order after the ten fields. */
   extra?: Record<string, unknown>;
   /** The whole body; `title` is ignored when it is given. */
@@ -76,8 +81,26 @@ export interface TreeSpec {
     string,
     string | null | { type?: ActorType; description?: string | null }
   >;
+  /** The tree's owners: people of the roster, when it has one. */
+  owners?: string[];
   /** Documentation locations: name → path relative to the project root. */
   docs?: Record<string, string>;
+  /**
+   * The outside events tasks may wait for: name → description or `null`, or
+   * the long form. An empty object still declares the key.
+   */
+  events?: Record<
+    string,
+    | string
+    | null
+    | {
+        description?: string | null;
+        rule?: string | null;
+        check?: string | null;
+      }
+  >;
+  /** The project's own frontmatter keys, declared. */
+  custom_fields?: string[];
   projects?: Record<string, string>;
   tasks?: Record<string, TaskSpec>;
   /** Archived tasks, ids relative to `.archive/`. */
@@ -111,6 +134,15 @@ export function specFrontmatter(spec: TaskSpec): Frontmatter {
     claimed_session: spec.claimed_session ?? null,
     created,
     updated: spec.updated ?? created,
+    ...(spec.waits === undefined
+      ? {}
+      : {
+          waits: {
+            for: spec.waits.for,
+            by: spec.waits.by ?? null,
+            since: spec.waits.since ?? FIXTURE_TIME,
+          },
+        }),
   };
 }
 
@@ -173,7 +205,22 @@ export function specConfig(spec: TreeSpec): Config {
             description: value.description ?? null,
           };
   }
+  config.owners.push(...(spec.owners ?? []));
   Object.assign(config.docs, spec.docs ?? {});
+  if (spec.events !== undefined) {
+    config.events = Object.create(null) as NonNullable<Config["events"]>;
+    for (const [name, value] of Object.entries(spec.events)) {
+      config.events[name] =
+        value === null || typeof value === "string"
+          ? { description: value, rule: null, check: null }
+          : {
+              description: value.description ?? null,
+              rule: value.rule ?? null,
+              check: value.check ?? null,
+            };
+    }
+  }
+  config.customFields.push(...(spec.custom_fields ?? []));
   Object.assign(config.projects, spec.projects ?? {});
   return config;
 }

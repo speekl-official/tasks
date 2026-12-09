@@ -83,9 +83,10 @@ If the claim is your own older session's, it becomes **orphaned** once that sess
 
 </Accordion>
 
-<Accordion title="A task shows `working by agent · orphaned since …`">
+<Accordion title="A task shows `working by agent · orphaned 3d`">
 
-Its claimant's session ended or went silent, so the claim protects nothing. The actor's
+Its claimant's session ended or went silent, so the claim protects nothing; the label says
+how long ago the session was last seen, and `show` gives the timestamp. The actor's
 next session takes it over with an ordinary claim, which records the superseded session
 and when it was last seen:
 
@@ -96,7 +97,7 @@ tasks claim wire-refresh
 
 ```txt
 ✓ claim auth-rework/wire-refresh: IN_PROGRESS → IN_PROGRESS
-  superseded agent s:s1 on auth-rework/wire-refresh (orphaned, last seen 2026-10-26T02:36:33Z)
+  superseded agent on auth-rework/wire-refresh (orphaned, last seen 2h ago)
 ```
 
 Another actor's orphaned claim is taken over only when a person says so. Should the
@@ -177,8 +178,9 @@ tasks show search/tests
 Another command holds `.tasks/.locks/tree.lock`. Writes are short, and every command waits
 up to two seconds before reporting this, so it usually means a burst of agents — retry.
 A holder touches its lock while it works, so a long write is never mistaken for a dead
-one; a lock older than ten seconds belongs to a dead process and is reclaimed
-automatically. A write into a listed tree whose own lock was free succeeds even while
+one. A command interrupted while it holds the lock (Ctrl-C, `SIGTERM`, `SIGHUP`) removes
+its lock before it ends; a process killed outright leaves it behind, and a lock older than
+ten seconds belongs to a dead process and is reclaimed automatically. A write into a listed tree whose own lock was free succeeds even while
 this tree's lock is busy: it then warns that `index.md` was not refreshed.
 If it persists, check for a hung `tasks` process; only when none runs is deleting the
 file safe — `.locks/` holds no state.
@@ -245,7 +247,8 @@ input.
 `ready` shows only what **you** may take now. A task is absent when it is:
 
 - outside the configured `scope` — retry with `--all`;
-- assigned to someone else, or held by a claimed or assigned ancestor;
+- assigned to someone else, or held by a claimed, assigned or waiting ancestor;
+- waiting for an outside event (`pending landing`), until someone ends the wait;
 - a parent whose children are still open — its work is theirs until they close;
 - blocked by a dependency, `BACKLOG`, or already claimed;
 - archived — excluded from every query.
@@ -253,6 +256,46 @@ input.
 `tasks list --all` shows every open task with its situation, which says which of these
 applies. `--done`, `--cancelled` and `--resolved` select closed tasks instead of the open
 set; situation flags combine with OR.
+
+</Accordion>
+
+<Accordion title="tasks mine says the hooks or the skill were written by an older tasks">
+
+After an upgrade of `tasks`, what an older version left in the repository may be behind
+it. `tasks mine` (and `tasks`, `tasks validate`) names each case with its command:
+
+- **Hooks an older version wrote.** Run `tasks hooks install --force` once. The hooks this
+  version writes run `tasks hooks run <Event>` and need no refreshing after later upgrades.
+  Do it once every machine has the new `tasks`: an older one answers the new hooks with a
+  usage error, which they swallow, so on that machine they do nothing until it is upgraded.
+- **A skill an older version installed.** Run `tasks skill install --force`.
+- **A skill a newer version installed.** The CLI on this machine is the one behind:
+  upgrade it (`npm install -g @speekl/tasks@latest`). `tasks skill install --force` refuses
+  to replace a newer skill with an older one, from the version that leaves `VERSION`
+  beside the skill on: `tasks` 1.0.0 knows no such file and overwrites the skill all the
+  same, leaving `VERSION` as it was. So upgrade `tasks` on every machine first, then
+  refresh.
+
+Commit `.claude/settings.json` and `.claude/skills/tasks/` after the commands, so the
+others get them.
+
+</Accordion>
+
+<Accordion title="tasks events check says a check failed">
+
+The command `config.yml` names as an event's `check` ended with a code other than zero, ran
+past its time, or printed a line that is not `<task id><tab><evidence>` for a task that
+waits for the event. Nothing is concluded about the event's tasks, and the exit code is
+still `0`. The report carries what the command wrote to standard error; run it by hand to
+see more, with the waiting tasks on its standard input:
+
+```sh
+tasks list --all --local --event landing --json | jq .tasks | .tasks/rules/landing.sh
+```
+
+Under `--every`, a failed run is kept and reported until the interval has passed, so that a
+check that hangs is not paid for at every session start. Once the check is mended, run
+`tasks events check` without the option: it runs every check again and keeps the new result.
 
 </Accordion>
 

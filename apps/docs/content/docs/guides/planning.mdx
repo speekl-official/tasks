@@ -1,0 +1,141 @@
+---
+title: Looking and planning
+description: For a person at the command line — where a tree stands, what the agent takes next, and replanning without force.
+icon: Eye
+---
+
+A tree has two kinds of users. An agent works the tasks and follows the
+[agent protocol](/docs/guides/agent-protocol). A person looks at the tree and plans in it:
+what is there, what waits on them, what the agent will take next, and what should change.
+This page is the person's side, and every command on it is typed by hand.
+
+## Where things stand
+
+`tasks` alone, inside a tree, is the place to start:
+
+```txt
+.tasks · billing · you are alice
+on you 6 · in work 1 · ready to take 9 · backlog 20
+
+tasks mine   what is on you          tasks tree    the whole tree
+tasks ready  what is free to take    tasks --help  every command
+```
+
+Each number is what its command would list for you, so the four commands under it are the
+next step:
+
+| To see                                 | Run                                                 |
+| -------------------------------------- | --------------------------------------------------- |
+| What waits on you                      | `tasks mine`                                        |
+| What is free to take                   | `tasks ready`                                       |
+| Everything open, nested                | `tasks tree`                                        |
+| One situation                          | `tasks list --waiting`, `--blocked`, `--backlog`, … |
+| One task: what it is                   | `tasks show <task>`                                 |
+| One task: what it takes to continue it | `tasks resume <task>`                               |
+| A listing in a narrow window           | `tasks ready --ids short`                           |
+| What happened today                    | `tasks log --since 1d --oneline`                    |
+| One task's history                     | `tasks log <task>`                                  |
+
+`show` ends its fields with where the task stands: the last entry of its log — who, how
+long ago, what happened — and, when work was started, how fresh its `state.md` is. The
+resume point itself, in full, is `tasks resume <task>`.
+
+In every listing the situation is coloured by what it asks of you. Bold is what waits on
+you; cyan is what someone can take next (`ready`, `closable`); yellow is in work, bright red
+is blocked, green is done. What is off the plan (`backlog`, `parked`, `cancelled`) is
+dimmed, and what is someone else's to move is left plain. A `!` before a label
+(`! orphaned 3d`) is a claim in trouble.
+
+`list`, `ready` and `mine` print each id in full, whatever the width of the window. Where
+long ids leave the titles no room,
+[`--ids short`](/docs/reference/commands#naming-tasks-in-a-listing) names each task by its
+last name instead — the shortest name the command line accepts for it, so what you see is
+what you type.
+
+## What the agent takes next
+
+`--as <actor>` on a read shows the tree as that actor sees it. Nothing is written and
+nothing is logged, so it is the way to look over the agent's shoulder:
+
+```sh
+tasks ready --as agent     # the agent's queue, in the order it will take it
+tasks mine --as agent      # what is on the agent: its claims, then its inbox
+tasks --as agent           # the agent's four numbers
+```
+
+An agent first continues what `mine` shows it — a task it had claimed, then its inbox — and
+only then takes new work with `claim --next`, which hands it the first line of its `ready`.
+If the order is not the one you want, change the plan, not the agent: raise a
+[priority](/docs/reference/commands#tasks-priority), `defer` what should wait, or `assign`
+the task you mean to the agent with a note.
+
+## Planning
+
+One task per command; a command given two acts on the first and names the other.
+
+```sh
+tasks new ops/payments/refund-round "Round refunds to the cent" \
+  --description "Partial refunds in a foreign currency are off by one." --assign agent
+tasks edit refund-round            # the definition, in your editor
+tasks priority refund-round high   # first in the queue
+tasks defer chargeback-evidence    # off the plan, with everything beneath it
+tasks dep add payout-holidays refund-round
+```
+
+`new --edit` opens the new task's body in `$VISUAL` or `$EDITOR` at once, and
+[`tasks edit`](/docs/reference/commands#tasks-edit) opens it later; both write back only
+when nobody changed the body meanwhile.
+
+**Look before a cascade.** `cancel`, `defer` and `schedule` reach every task beneath the
+one you name. `--dry-run` runs every check under the tree's lock, as the real run would, and
+lists what the cascade would reach, without writing into the tree:
+
+```sh
+tasks cancel ops/payments -m "moved to the provider" --dry-run
+```
+
+**A group taken by mistake.** `tasks new ops/payments "…"`, typed with a group's path, turns
+the group into a task and the tasks in it into its children; the confirmation says so.
+`tasks delete ops/payments --keep-children` takes the task back and leaves them where they
+were.
+
+## Owners: replanning what you gave the agent
+
+`tasks assign <task> agent` is how you give the agent its next work. From then on the task
+is the agent's to act on, and without more said, yours no longer: `priority`, `defer`,
+`unassign`, `done` and `claim` on it are refused to you, because authority comes from being
+the assignee or the assignee of a task above — and in a tree of groups there is no task
+above. Forcing every time is the wrong habit to learn.
+
+Name yourself an owner of the tree instead, once:
+
+```yaml title=".tasks/config.yml"
+actors:
+  alice: maintainer; plans the work
+  agent: the coding agent
+owners: [alice]
+```
+
+An [owner](/docs/reference/configuration#owners) may make any write to any task of the
+tree that no live claim protects, whoever it is assigned to. A task an agent is working on
+right now stays the agent's: that still takes `--force`, and should. An owner holds
+nothing — `ready` and `mine` list the same as before, for you and for the agent — and an
+owner is always a person.
+
+## Typing ids
+
+A task is named by its id in full or by its last names, whole: `refund-round` for
+`ops/payments/refund-round`. Part of a name matches nothing; the answer then lists the ids
+that contain what you typed. Better not to type them at all — load the completion script
+from your shell's start file:
+
+```sh
+source <(tasks completion zsh)       # ~/.zshrc, after compinit
+eval "$(tasks completion bash)"      # ~/.bashrc
+tasks completion fish | source       # ~/.config/fish/config.fish
+```
+
+Tab then completes commands, options, task ids (open ones for most commands, the names the
+command line accepts and no others), `alias:` for listed projects, group paths for `new`,
+and actors for `assign` and `--as`. See
+[`tasks completion`](/docs/reference/commands#tasks-completion).

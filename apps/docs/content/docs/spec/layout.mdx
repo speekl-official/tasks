@@ -35,7 +35,7 @@ tasks about it do not.
     <anything else>     workspace content, ignored by the scanner
     <segment>/          a child task, or a group, or workspace content
   .archive/             OPTIONAL archived tasks, mirroring live paths
-  .locks/               OPTIONAL transient lock and session files
+  .locks/               OPTIONAL transient lock, session and check-result files
 ```
 
 ## Segments, groups and tasks
@@ -107,12 +107,21 @@ An implementation:
 - MAY offer a **delete** that removes a live task without archiving it, only when the task has no
   log entry other than its creation, no `state.md`, nothing beneath it (no child task and no
   segment-named directory that could hold one), no live task references it, and the caller is
-  authorized as for a transition of it. Everything else is archived.
+  authorized as for a transition of it. Everything else is archived. On explicit request
+  (`--keep-children`) such a delete MAY remove a task that has something beneath it, under the
+  other conditions unchanged: it removes the task's own [reserved files](/docs/spec/workspace) —
+  the manifest, the log, `design.md` and `plan.md` — and leaves the directory, which is a group
+  again, with every task in it and every other file untouched. That is the way back from a task
+  created at the path of a group by mistake; the tasks that were its children are the children
+  of its own parent again.
 
 ## `.locks/`
 
 `.tasks/.locks/` holds the tree lock and the session registry (see
-[Concurrency](/docs/spec/layout#concurrency) and [Sessions and liveness](/docs/spec/sessions)). It MUST NOT be
+[Concurrency](/docs/spec/layout#concurrency) and [Sessions and liveness](/docs/spec/sessions)) and, where an
+implementation runs the checks of events, what their last runs said
+([Checks](/docs/spec/cli#checks)). None of it is truth: a kept check result spares a run, and a
+task waits until an actor ends its wait whatever that result says. It MUST NOT be
 committed to version control; an implementation that scaffolds a tree SHOULD write a
 `.tasks/.gitignore` containing `.locks/`.
 

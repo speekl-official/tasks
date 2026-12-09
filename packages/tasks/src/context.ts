@@ -9,7 +9,8 @@ import type { Project } from "./core/discovery.js";
 import type { DiscoveryOptions } from "./core/discovery.js";
 import { requireProject } from "./core/discovery.js";
 import { GateResolver, requireAvailable } from "./core/gates.js";
-import { assertTaskPath } from "./core/ids.js";
+import { parseFields } from "./core/fields.js";
+import { assertTaskPath, shortestNames } from "./core/ids.js";
 import type { LoadedTree } from "./core/projects.js";
 import { Projects } from "./core/projects.js";
 import {
@@ -35,7 +36,7 @@ import {
   SESSION_ENV,
 } from "./core/types.js";
 import { TaskError } from "./errors.js";
-import { ui, writeErr } from "./output.js";
+import { uiErr, writeErr } from "./output.js";
 
 /** The options every command accepts, declared once on the program. */
 export interface GlobalOptions {
@@ -43,6 +44,8 @@ export interface GlobalOptions {
   as?: string;
   session?: string;
   json?: boolean;
+  /** `--fields <list>` of the commands that take it. */
+  fields?: string;
 }
 
 export interface CommandContext {
@@ -55,6 +58,8 @@ export interface CommandContext {
   gates: GateResolver;
   identity: Identity;
   json: boolean;
+  /** The keys of a task object `--fields` keeps, or `null` for whole objects. */
+  fields: readonly string[] | null;
   /** Print a warning on stderr: a condition the command survives. */
   diagnose(message: string): void;
   /** Re-read the local tree from disk and drop cached gate resolutions. */
@@ -71,6 +76,7 @@ export function globalOptions(command: Command): GlobalOptions {
     as: merged.as,
     session: merged.session,
     json: merged.json,
+    fields: merged.fields,
   };
 }
 
@@ -87,6 +93,17 @@ export function discoveryOptions(options: GlobalOptions): DiscoveryOptions {
   return { worktree: options.dir === undefined };
 }
 
+/** `--fields` trims the JSON document, so it means nothing without one. */
+function fieldsOf(options: GlobalOptions): readonly string[] | null {
+  if (options.fields === undefined) return null;
+  if (options.json !== true) {
+    throw TaskError.usage("--fields trims the --json document; add --json.", {
+      fields: options.fields,
+    });
+  }
+  return parseFields(options.fields);
+}
+
 /** Identity without a tree: what `init` needs before anything exists. */
 export async function resolveCommandIdentity(
   options: GlobalOptions,
@@ -100,7 +117,7 @@ export async function resolveCommandIdentity(
     diagnose:
       options.json === true
         ? undefined
-        : (message) => writeErr(ui.warn(message)),
+        : (message) => writeErr(uiErr.warn(message)),
   });
 }
 
@@ -123,13 +140,26 @@ export async function assertV2Tree(project: Project): Promise<void> {
   );
 }
 
+/** How a command opens its workspace, where it differs from the rest. */
+export interface OpenOptions {
+  /**
+   * A heartbeat that cannot be written is skipped rather than fatal: for a
+   * command that only reports, which a read-only working copy may run.
+   */
+  heartbeatOptional?: boolean;
+}
+
 /**
  * Open the workspace for a command: discovery from `-C`, the version check,
  * the local tree, the projects it lists, the acting identity, and the
  * heartbeat that every command with a session writes before its own work.
  */
-export async function openContext(command: Command): Promise<CommandContext> {
+export async function openContext(
+  command: Command,
+  open: OpenOptions = {},
+): Promise<CommandContext> {
   const options = globalOptions(command);
+  const fields = fieldsOf(options);
   const startDir = startDirectory(options);
   const project = await requireProject(startDir, discoveryOptions(options));
   await assertV2Tree(project);
@@ -140,7 +170,11 @@ export async function openContext(command: Command): Promise<CommandContext> {
   const gates = new GateResolver(projects);
 
   if (identity.session) {
-    await heartbeat(projects, identity.session);
+    try {
+      await heartbeat(projects, identity.session);
+    } catch (err) {
+      if (!open.heartbeatOptional) throw err;
+    }
   }
 
   const context: CommandContext = {
@@ -155,10 +189,11 @@ export async function openContext(command: Command): Promise<CommandContext> {
     gates,
     identity,
     json: options.json === true,
+    fields,
     // A warning the command survives; under --json stderr is the error
     // envelope's alone, so it is dropped there.
     diagnose: (message) => {
-      if (options.json !== true) writeErr(ui.warn(message));
+      if (options.json !== true) writeErr(uiErr.warn(message));
     },
     async reload() {
       await projects.reload(projects.local);
@@ -199,7 +234,7 @@ function checkRoster(
     operator,
     overridden ? "operator" : "actor",
   );
-  if (warning !== null) writeErr(ui.warn(warning));
+  if (warning !== null) writeErr(uiErr.warn(warning));
 }
 
 /**
@@ -268,6 +303,24 @@ function namesTreePath(tree: Tree, id: string): boolean {
 }
 
 /**
+ * An explicit scope: a task or group path of the local tree, or exit 3, so
+ * a typo fails instead of answering with a silent empty set.
+ */
+export function assertLocalScope(
+  context: CommandContext,
+  value: string,
+): string {
+  const scope = assertTaskPath(value, "scope");
+  if (!namesTreePath(context.tree, scope)) {
+    throw TaskError.notFound(
+      `No task or group "${scope}" in ${context.project.tasksDir}; a scope is a path of the local tree.`,
+      { scope },
+    );
+  }
+  return scope;
+}
+
+/**
  * The local scope of `ready`, `list`, `tree` and `claim --next`: `--scope`
  * when given, none under `--all`, else the configured `scope`. A scope is a
  * path of the local tree; while one is in force the command keeps to that
@@ -290,14 +343,7 @@ export function resolveScope(
         { scope: options.scope },
       );
     }
-    const scope = assertTaskPath(options.scope, "scope");
-    if (!namesTreePath(context.tree, scope)) {
-      throw TaskError.notFound(
-        `No task or group "${scope}" in ${context.project.tasksDir}; a scope is a path of the local tree.`,
-        { scope },
-      );
-    }
-    return scope;
+    return assertLocalScope(context, options.scope);
   }
   if (options.all) return null;
 
@@ -323,7 +369,7 @@ function resolveIdIn(
 ): string {
   return resolveTaskId(load.tree, rest, {
     argument,
-    qualify: (id) => projects.qualify(load, id),
+    qualify: (id) => projects.qualifyArgument(load, id),
   });
 }
 
@@ -350,6 +396,29 @@ export async function resolveTaskArgument(
 }
 
 /**
+ * For every live task of `trees`, by the id output shows (qualified for a
+ * listed project), the shortest name the command line accepts for it:
+ * judged against every live task of its own tree, shown or not, as the
+ * command line judges it.
+ */
+export function shortNamesIn(
+  context: CommandContext,
+  trees: readonly LoadedTree[],
+): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const load of trees) {
+    const live = [...load.tree.byId.keys(), ...load.tree.malformedById.keys()];
+    for (const [id, name] of shortestNames(live)) {
+      out.set(
+        context.projects.qualify(load, id),
+        context.projects.qualify(load, name),
+      );
+    }
+  }
+  return out;
+}
+
+/**
  * Every task of `load` derived for the calling actor, and `id` among them.
  * Derivation reads the whole tree, since a task's conditions depend on its
  * ancestors, children and references.
@@ -363,6 +432,7 @@ export async function deriveWithin(
     snapshotFromContext(context),
     load,
     context.identity.actor,
+    context.identity.session,
   );
   const task = derived.get(id);
   if (task === undefined) {

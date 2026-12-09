@@ -68,13 +68,50 @@ export function parseSince(
   if (duration) {
     const amount = Number(duration[1]);
     const unit = UNIT_MS[duration[2]!]!;
-    return formatIso(new Date(now.getTime() - amount * unit));
+    const when = new Date(now.getTime() - amount * unit);
+    if (Number.isNaN(when.getTime())) {
+      throw TaskError.usage(
+        `Invalid ${flag} "${arg}": the duration reaches further back than any time a date can hold.`,
+        flag === "--since" ? { since: arg } : { option: flag, value: arg },
+      );
+    }
+    return formatIso(when);
   }
 
   throw TaskError.usage(
     `Invalid ${flag} "${arg}": expected a timestamp such as 2026-09-21T09:14:00Z, a date such as 2026-09-21, or a duration such as 30m, 12h, 7d or 2w.`,
     flag === "--since" ? { since: arg } : { option: flag, value: arg },
   );
+}
+
+/**
+ * A duration as milliseconds: `<n>m`, `<n>h`, `<n>d` or `<n>w`, the grammar
+ * of `--since`. `flag` names the option in the usage error.
+ */
+export function parseDuration(arg: string, flag: string): number {
+  const duration = DURATION_PATTERN.exec(arg);
+  const amount = duration === null ? Number.NaN : Number(duration[1]);
+  const span = duration === null ? Number.NaN : amount * UNIT_MS[duration[2]!]!;
+  if (!Number.isSafeInteger(span)) {
+    throw TaskError.usage(
+      `Invalid ${flag} "${arg}": expected a duration such as 30m, 12h, 7d or 2w.`,
+      { option: flag, value: arg },
+    );
+  }
+  return span;
+}
+
+/**
+ * A duration `parseDuration` read, spelled canonically: in the largest unit
+ * that holds it whole, without leading zeroes (`000…01h` and `60m` are
+ * `1h`). Never longer than a safe integer and its unit.
+ */
+export function durationText(ms: number): string {
+  for (const unit of ["w", "d", "h"] as const) {
+    if (ms > 0 && ms % UNIT_MS[unit]! === 0)
+      return `${ms / UNIT_MS[unit]!}${unit}`;
+  }
+  return `${Math.round(ms / MINUTE_MS)}m`;
 }
 
 /** The canonical timestamp `days` days before `now`. */
@@ -85,4 +122,40 @@ export function daysBefore(days: number, now: Date = new Date()): string {
 /** Fractional minutes elapsed since `date`; negative when it lies ahead. */
 export function minutesSince(date: Date, now: Date = new Date()): number {
   return (now.getTime() - date.getTime()) / MINUTE_MS;
+}
+
+/**
+ * An age as a sentence says it: `3h ago`, `just now` under a minute. A
+ * timestamp that is not canonical is shown as it is, as `compactAge` does.
+ */
+export function agoText(timestamp: string, now: Date = new Date()): string {
+  const age = compactAge(timestamp, now);
+  if (age === "now") return "just now";
+  return isIsoTimestamp(timestamp) ? `${age} ago` : age;
+}
+
+const DAY_MINUTES = 24 * 60;
+const MONTH_DAYS = 30;
+const YEAR_DAYS = 365;
+
+/**
+ * The time since a canonical timestamp as a compact age for a column: `now`
+ * under a minute (an instant ahead of the clock too), then `5m`, `3h` (up to
+ * two days), `2d` (up to two weeks), `5w` (up to eight), `4mo` (up to a
+ * year), `1y`. Rounded down at every step, so an age never reads older than
+ * it is, and an anniversary reads as the full year; a timestamp that is not
+ * canonical is shown as it is.
+ */
+export function compactAge(timestamp: string, now: Date = new Date()): string {
+  if (!isIsoTimestamp(timestamp)) return timestamp;
+  const minutes = minutesSince(new Date(timestamp), now);
+  if (minutes < 1) return "now";
+  if (minutes < 60) return `${Math.floor(minutes)}m`;
+  const hours = minutes / 60;
+  if (hours < 48) return `${Math.floor(hours)}h`;
+  const days = minutes / DAY_MINUTES;
+  if (days < 14) return `${Math.floor(days)}d`;
+  if (days < 56) return `${Math.floor(days / 7)}w`;
+  if (days < YEAR_DAYS) return `${Math.floor(days / MONTH_DAYS)}mo`;
+  return `${Math.floor(days / YEAR_DAYS)}y`;
 }

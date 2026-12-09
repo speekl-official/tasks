@@ -34,6 +34,20 @@ under `--json`. Two commands answer with a document **and** a non-zero code:
 `validate` with an error finding and `session-check` with a violation print their result
 on stdout and exit `4`.
 
+Every task object, alone or as a row of a collection, can be trimmed with `--fields <list>`
+beside `--json`: `tasks ready --json --fields id,situation,effective_priority` answers with
+rows of those three keys, in that order, inside the usual collection; `resume --json --fields id,child_tasks`
+trims the children the same way. The names are the keys
+below and the extras `show`, `resume` and the transitions add; a name no document has is
+exit `2` before any write, and `--fields` without `--json` is exit `2`. The shapes on this page
+are what a command emits without `--fields`.
+
+One more key can join any document: **`ignored`**, the arguments the command line carried
+beyond what the command takes. `tasks done a b -m "…" --json` closes `a` and answers with its
+task object plus `"ignored": ["b"]`; a refusal carries the list beside `error`. The key is
+absent when nothing was ignored, which is every invocation that passes a command what it
+takes. A person gets the same as a warning on stderr.
+
 ## Exit codes
 
 ```txt
@@ -43,7 +57,9 @@ on stdout and exit `4`.
                 ambiguous suffix, missing message, invalid config.yml, unsupported
                 version, a v1 tree (local, or a listed project addressed by alias), an
                 actor or session that fails its pattern, an
-                actor the roster does not list, a command group without its subcommand
+                actor the roster does not list, an event the tree does not list, a
+                command of a wait in a tree that declares no events, a command group
+                without its subcommand
 3  not found    no tree discovered, no such task, a path only in .archive/,
                 nothing for claim --next to take
 4  conflict     the tree's state forbids the command: illegal transition, authorization,
@@ -66,7 +82,7 @@ be reworded in a patch release; codes may not. `--help` and `--version` exit `0`
 {
   "error": {
     "code": "CONFLICT",
-    "message": "auth-rework/token-schema is IN_PROGRESS and has no state.md; write it before pausing (`tasks state auth-rework/token-schema` reads it from stdin).",
+    "message": "auth-rework/token-schema is IN_PROGRESS and has no state.md; write it before pausing: `tasks state auth-rework/token-schema --edit` opens it in your editor, `tasks state auth-rework/token-schema` reads it from stdin.",
     "details": { "id": "auth-rework/token-schema", "kind": "missing-state" }
   }
 }
@@ -84,23 +100,30 @@ be reworded in a patch release; codes may not. `--help` and `--version` exit `0`
 | ----------------------------------------- | ------------------------------------------------------------------------- |
 | Illegal transition                        | `id`, `from`, `to`, and `allowed`: the statuses the command applies to    |
 | Authorization                             | `id`, `claimed_by`, `claimed_session`, `assignee`, `liveness`             |
-| Unsatisfied start gate                    | `id`, `blocked_by`: `[{ref, reason, status}]`                             |
-| Unsatisfied finish gate                   | `id`, `open_children`, `finishes_after`: `[{ref, reason, status}]`        |
+| Unsatisfied start gate                    | `id`, `blocked_by`: `[{ref, task, reason, status}]`                       |
+| Unsatisfied finish gate                   | `id`, `open_children`, `finishes_after`: `[{ref, task, reason, status}]`  |
 | Cascade over a live or unknown claim      | `id`, `claims`: `[{id, claimant, session, liveness}]`                     |
-| Ancestor in `BACKLOG`, claimed or assigned | `id`, `ancestor`                                                         |
+| Ancestor in `BACKLOG`, claimed, assigned or waiting | `id`, `ancestor`                                                |
 | Missing or present `state.md`             | `id`, `kind`                                                              |
 | Ambiguous suffix                          | `argument`, `candidates`                                                  |
+| No task at the path given                 | `argument`; `candidates` when ids contain the text: those ids, five at most |
 | Archive with dependents                   | `id`, `dependents`                                                        |
 | A task that exists only in the archive, or a `restore`/`purge` path with nothing archived | `id`, `archived: true` |
 | A v1 tree                                 | `tasksDir`, `version: 1`, `upgrade: "tasks migrate"`                      |
 | A listed project that cannot be addressed | `argument`, `project`, `reason`, `dir`; `version` and `upgrade` for a v1 tree; the same for every command |
 | A busy tree lock                          | `kind: "locked"`, `lock`, `holder` (`{pid, hostname, timestamp}` or `null`) |
 | An actor the roster does not list         | `field`, `value`, `actors`, `file`                                        |
+| An event the tree does not list           | `field`, `value`, `events`, `file`                                        |
+
+`argument` is the argument as it was typed, with the alias of a listed project
+(`peer:cod`), in every command; `candidates`, and the `id` of an archive path that names
+nothing, carry the alias that was typed too, so each can be put on the command line as it
+stands.
 
 Conflicts also carry **`details.kind`**, one word naming the refusal, so a caller can
 branch without reading the message. An option the parser refuses is a usage error with
 `kind: "parser"` and no other detail; an internal error may carry a kind too, such as
-`special-file` from `move`:
+`special-file` from `move`, and so may a not-found, `task-replaced`:
 
 | `kind`                  | Refused by                                     | With                                    |
 | ----------------------- | ---------------------------------------------- | --------------------------------------- |
@@ -109,13 +132,14 @@ branch without reading the message. An option the parser refuses is a usage erro
 | `already-claimed`       | `claim` of a task this session already holds   | as `authorization`                      |
 | `start-gate`            | `claim`, `done`                                | `blocked_by`                            |
 | `finish-gate`           | `done`                                         | `open_children`, `finishes_after`       |
-| `held`                  | `claim` under a claimed or assigned ancestor   | `ancestor`                              |
+| `held`                  | `claim` under a claimed, assigned or waiting ancestor | `ancestor`                       |
 | `backlog-ancestor`      | `claim`, `schedule` under a `BACKLOG` ancestor | `ancestor`                              |
 | `resolved-ancestor`     | `claim`, `reopen`, `new`, `restore`, `move` under a resolved ancestor | `ancestor`, `status`; `task` too for `restore` |
-| `cascade-claim`         | `defer`, `cancel`, `move` over work in progress | `claims`                               |
+| `cascade-claim`         | `defer`, `cancel`, `move` over work in progress | `claims`; `cascaded` under `--dry-run`  |
 | `missing-state`         | `pause`, `handoff`                             |                                         |
 | `present-state`         | `release`, `delete`                            |                                         |
 | `not-assigned`          | `unassign`                                     | `assignee`                              |
+| `not-waiting`           | `unwait` on a task that waits for nothing      | `waits`                                 |
 | `malformed`             | any command on a task whose `task.md` does not parse | `path`, `message`                 |
 | `malformed-ancestor`    | a command that must read an unreadable ancestor | `ancestor`, `path`; `task`, `ancestor`, `status: null` for `restore` |
 | `malformed-descendants` | a cascade, `move` or `restore` over unreadable tasks | `descendants` or `tasks`          |
@@ -132,10 +156,14 @@ branch without reading the message. An option the parser refuses is a usage erro
 | `not-resolved`          | `archive` of an open task                      | `status`                                |
 | `open-descendants`      | `archive` with open tasks beneath              | `open_descendants`                      |
 | `dependents`            | `archive` without `--force`, `delete`          | `dependents`; `delete` adds `alternative: "archive"` |
-| `history`, `descendants` | `delete` of a task that was worked, or has tasks beneath | `entries` or `descendants`, and `alternative: "archive"` |
+| `history`, `descendants` | `delete` of a task that was worked, or has tasks beneath (`descendants` only without `--keep-children`) | `entries` or `descendants`, and `alternative: "archive"` |
 | `state-changed`         | `state --edit` when the file changed meanwhile | `kept`                                  |
-| `editor`                | `state --edit` when the editor exits non-zero  | `editor`, `code`, `signal`              |
+| `body-changed`          | `edit`, `new --edit` when the body of `task.md` changed meanwhile | `kept`; `created` for `new --edit` |
+| `task-replaced`         | `edit`, `state`, `new --edit` when the task was moved away and another created at its id meanwhile (not found, exit `3`) | `id`; `kept` for an editor's copy; `created` for `new --edit` |
+| `editor`                | `state --edit`, `edit`, `new --edit` when the editor exits non-zero | `editor`, `code`, `signal`; `output`, the end of what the editor printed when it had no terminal to draw on; `created` for `new --edit` |
+| `collection`            | `set` of a key that holds a list or a mapping  | `id`, `key`                             |
 | `locked`                | any write while another command holds the tree lock | `lock`, `holder`                   |
+| `project-changed`       | a write into a listed project when this tree's `config.yml` stopped listing it under the alias the command named, or at all, while the command waited | `alias`, `root`, `file`; `kept` for an edit |
 
 ### The `migrate` refusal
 
@@ -186,6 +214,8 @@ frontmatter fields, the task's identity, and the absolute path of its directory.
 | `project`         | The alias of the task's tree, `null` for the local tree.                          |
 | `title`           | The first `# ` heading of the body, else the name.                                |
 | `status` … `updated` | The ten [frontmatter fields](/docs/reference/file-format#taskmd), as stored.   |
+| `waits`           | In a tree that declares [`events`](/docs/reference/configuration#events): what the task waits for outside the tree, `{for, by, since}`, with `by` `null` when the wait names nobody; present only on a task that has a wait. |
+| `custom_fields`   | The keys the convention does not define — the project's own — as read, in read order; present only when the file has any. A number YAML reads as infinite or not a number comes as the string `.inf`, `-.inf` or `.nan`. |
 | `path`            | The absolute path of the task **directory**.                                      |
 
 ### Derived conditions
@@ -196,11 +226,11 @@ never stored.
 
 | Field                | Notes                                                                                 |
 | -------------------- | ------------------------------------------------------------------------------------- |
-| `situation`          | One of `done`, `cancelled`, `working`, `parked`, `backlog`, `held`, `waiting`, `assigned`, `blocked`, `closable`, `open`, `ready`. Its object is in the fields below. |
-| `blocked_by`         | Unsatisfied `depends_on` references: `[{ref, reason, status}]`; empty for a resolved task. |
+| `situation`          | One of `done`, `cancelled`, `working`, `parked`, `backlog`, `held`, `pending`, `waiting`, `assigned`, `blocked`, `closable`, `open`, `ready`. Its object is in the fields below. |
+| `blocked_by`         | Unsatisfied `depends_on` references: `[{ref, task, reason, status}]` — `ref` as stored, `task` as the command line names the target (`alias:path`, bare for the local tree, `null` when no alias names its tree); empty for a resolved task. |
 | `ready`              | Ready for the calling actor.                                                          |
 | `effective_priority` | The highest of the task's own priority and its ancestors'.                            |
-| `held_by`            | The nearest claimed or assigned ancestor — or a malformed one, which holds for all anyone can tell — or `null`; `null` for a resolved task. |
+| `held_by`            | The nearest claimed, assigned or waiting ancestor — or a malformed one, which holds for all anyone can tell — or `null`; `null` for a resolved task. |
 | `started`            | A `state.md` exists on the task or beneath it.                                        |
 | `children`           | `{open, resolved}`: live children by state.                                           |
 | `active`             | A task beneath is `IN_PROGRESS`.                                                      |
@@ -208,6 +238,7 @@ never stored.
 | `closable`           | An open task with children or `finishes_after` whose finish gate is satisfied.        |
 | `liveness`           | For `IN_PROGRESS`: `live`, `orphaned` or `unknown`; else `null`. `last_seen` is `null` too for a claim without a session. |
 | `last_seen`          | The claimant session's last heartbeat, or `null`.                                     |
+| `yours`              | How the task is yours: `this-session` (a claim of this session, or one without a session when you have none), `orphaned` (your claim whose session is gone), `elsewhere` (your claim in another live session, or of unknown liveness), `inbox` (assigned to you, not claimed by you), `expected` (a task you neither claim nor are assigned whose wait names you: a step expected of you); else `null`. |
 | `last_entry`         | The most recent log entry — `{time, actor, via, session, text}` — or `null`.          |
 
 ```json
@@ -230,7 +261,12 @@ never stored.
   "path": "/Users/you/acme-api/.tasks/auth-rework/wire-refresh",
   "situation": "blocked",
   "blocked_by": [
-    { "ref": "auth-rework/token-schema", "reason": "not-done", "status": "IN_PROGRESS" }
+    {
+      "ref": "auth-rework/token-schema",
+      "task": "auth-rework/token-schema",
+      "reason": "not-done",
+      "status": "IN_PROGRESS"
+    }
   ],
   "ready": false,
   "effective_priority": "normal",
@@ -242,6 +278,7 @@ never stored.
   "closable": false,
   "liveness": null,
   "last_seen": null,
+  "yours": null,
   "last_entry": {
     "time": "2026-10-26T02:55:55Z",
     "actor": "alice",
@@ -277,8 +314,9 @@ A task being worked carries its claim and its liveness:
 | `body`          | The markdown body of `task.md`.                                                |
 | `workspace`     | The vocabulary files present, in reading order: `["state.md", "log.md"]`.      |
 | `referenced_by` | Live tasks, here and in listed projects, whose `depends_on` or `finishes_after` name this task. |
+| `event`         | Only for a task that has a wait: what the tree says of the event it waits for, `{event, listed, description, rule, checked}` as a row of [`events`](#events) without `waiting`. |
 
-`resume` adds `body`, `workspace` and `referenced_by` too, and:
+`resume` adds `body`, `workspace`, `referenced_by` and `event` too, and:
 
 | Field         | Notes                                                                                  |
 | ------------- | -------------------------------------------------------------------------------------- |
@@ -338,6 +376,26 @@ A task being worked carries its claim and its liveness:
 human output presents it. `--depth` and `--top` choose the rows and nothing else: the shape
 is the same, and `count` follows.
 
+`mine`, and only `mine`, adds `notices` when the project's setup of the CLI is out of step
+with it; the key is absent when all is in step, so the shape above is what a document
+usually has:
+
+```json
+"notices": [
+  { "kind": "hooks-outdated", "message": "The tasks hooks in .claude/settings.json (SessionStart, Stop) were written by an older tasks. A person runs `tasks hooks install --force` once to replace them, keeping their actor; the hooks this version writes need no refreshing after an upgrade.", "command": "tasks hooks install --force" }
+]
+```
+
+| `kind`           | Says                                                                                   |
+| ---------------- | -------------------------------------------------------------------------------------- |
+| `hooks-outdated` | `.claude/settings.json` holds tasks hooks in the form an older version wrote, their logic in the line. `command` is `tasks hooks install --force`. |
+| `skill-outdated` | The skill in `.claude/skills/tasks` was installed by an older version and differs from the one this version ships. `command` is `tasks skill install --force`. |
+| `cli-outdated`   | The skill was installed by a newer version than this CLI: the CLI is the one behind. `command` upgrades it. |
+
+A notice stops nothing: it is for a person, and an agent passes it on. It is read from the
+repository alone; nothing asks a network which version is the latest. `tasks validate`
+reports the same three as warnings.
+
 ## Log entries
 
 `log --since` emits entries across the trees in time order, oldest first:
@@ -375,6 +433,7 @@ reads after the write, plus:
 | `cascaded`   | `defer`, `schedule`, `cancel`, always                 | The tasks the cascade reached, in tree order; may be `[]`. |
 | `dependents` | `cancel`, always                                     | Open tasks whose `depends_on` names a task it cancelled — now stranded. |
 | `holds`      | `claim`, `assign`, `handoff`, when the count is above 0 | How many open descendants the task now holds.        |
+| `dry_run`    | `defer`, `schedule`, `cancel` under `--dry-run`      | `true`: nothing was written into the tree. The task object is the task as it stands, `cascaded` what the cascade would reach, `dependents` what `cancel` would strand. |
 
 ```json
 {
@@ -406,8 +465,26 @@ reads after the write, plus:
 }
 ```
 
-`new`, `restore`, `dep add`/`rm` and `after add`/`rm` print the task object with derived
-conditions too.
+A dry run exits with the code the real run would have. Refused, it prints the real run's
+envelope with the reach added to `details`:
+
+```json
+{
+  "error": {
+    "code": "CONFLICT",
+    "message": "cancel ops/payments would reach work in progress: ops/payments/refunds (claimed by agent s:7f3a, live). Wait for the claimant to pause, or pass --force. Dry run: the cascade would reach ops/payments/refunds, ops/payments/chargebacks; nothing was written.",
+    "details": {
+      "id": "ops/payments",
+      "claims": [{ "id": "ops/payments/refunds", "claimant": "agent", "session": "7f3a", "liveness": "live" }],
+      "kind": "cascade-claim",
+      "cascaded": ["ops/payments/refunds", "ops/payments/chargebacks"]
+    }
+  }
+}
+```
+
+`new`, `edit`, `restore`, `dep add`/`rm` and `after add`/`rm` print the task object with
+derived conditions too.
 
 ## Other commands
 
@@ -420,6 +497,7 @@ conditions too.
   "refs": [
     {
       "ref": "billing/invoices",
+      "task": "billing/invoices",
       "project": null,
       "id": "billing/invoices",
       "satisfied": false,
@@ -430,9 +508,10 @@ conditions too.
 }
 ```
 
-Every reference, satisfied or not. `project` is the target's alias, `null` for the local
-tree, or its project path for a tree reached without an alias; `id` is the target inside
-its own tree; `reason` is `null` when satisfied; `status` is `null` when the target is not
+Every reference, satisfied or not. `task` is the target as the command line names it,
+`alias:path` for a listed project and bare for the local tree, or `null` when no alias
+names its tree; `project` is the target's alias, `null` for the local tree, or its project
+path for a tree reached without an alias; `id` is the target inside its own tree; `reason` is `null` when satisfied; `status` is `null` when the target is not
 a live, readable task.
 
 ### `actors`
@@ -442,11 +521,68 @@ a live, readable task.
 ```
 
 `actor` and `via` are the caller, as `init` reports them. `actors` lists the roster in
-its configured order, then by name every other actor an open task names and the caller;
+its configured order, then by name every other actor an open task names (its claimant,
+its assignee or the actor its wait names) and the caller;
 `type` is `person` or `agent` (the roster's, or by the name convention for an unlisted
 one), `description` is the roster's line or `null`, `listed` whether `config.yml` names the
 actor, `claimed` and `assigned` count the open tasks across the spanned trees. `projects`
-and `unavailable` are as in the collection object.
+and `unavailable` are as in the collection object. When a task manifest of the spanned
+trees cannot be read, the counts leave its task out and the object carries `malformed`,
+`{ "path", "message" }` for each as in the collection object; when every manifest reads the
+key is absent.
+
+In a tree whose `config.yml` names [`owners`](/docs/reference/configuration#owners), every
+row carries one more key, `owner`: `true` for an owner, `false` for anyone else, and an
+owner that nothing else lists gets a row of its own. In a tree that names none the key is
+absent, so the rows above are the whole shape there.
+
+```json
+{ "actor": "alice", "type": "person", "description": "maintainer; approves plans and does releases", "listed": true, "claimed": 1, "assigned": 2, "owner": true }
+```
+
+### `events`
+
+```json
+{ "declared": true, "events": [ { "event": "landing", "listed": true, "description": "alice commits and opens the pull request; over when it is merged", "rule": { "path": "docs/tasks-rules.md", "present": true }, "checked": true, "waiting": [ { "id": "payments/refund-rounding", "title": "Round refunds to the cent", "situation": "pending", "by": "alice", "since": "2026-11-25T23:48:15Z" } ] } ], "malformed": [] }
+```
+
+`declared` says whether `config.yml` has the `events` key. `events` lists the declared
+events in their order: `description` is the event's line or `null`, `rule` the path as
+configured with `present`, whether it exists on this machine, or `null`; `checked` says
+whether the event has a `check`; `waiting` lists the open tasks whose wait names the event,
+oldest wait first, each with `id`, `title`, `situation`, `by` (the actor the wait names, or
+`null`) and `since`. An event a task still waits for although the list no longer has it
+follows, by name, with `listed: false`. `malformed` lists `{ "path", "message" }` for each
+manifest of this tree that could not be read, as in the
+[collection object](#collection-object): a task among them may wait, so an empty
+`waiting` is the whole answer only when `malformed` is empty too. The document describes this
+tree alone; in a tree that declares no events it is
+`{ "declared": false, "events": [], "malformed": [] }`.
+
+### `events check`
+
+```json
+{ "declared": true, "events": [ { "event": "landing", "listed": true, "description": "alice commits and opens the pull request; over when it is merged", "rule": { "path": "docs/tasks-rules.md", "present": true }, "checked": true, "check": { "ran": "2026-11-28T09:14:00Z", "fresh": true, "failure": null }, "waiting": [ { "id": "payments/refund-rounding", "title": "Round refunds to the cent", "situation": "pending", "by": "alice", "since": "2026-11-25T23:48:15Z", "happened": true, "evidence": "merged as abc123 (#12)" } ] } ], "happened": 1, "open": 0, "failed": 0, "malformed": [] }
+```
+
+The rows of [`events`](#events) for the events that open tasks wait for, in the same order
+(or for the events named on the command line, in the order given), each with what its check
+said:
+
+| Field                  | Notes                                                                                      |
+| ---------------------- | ------------------------------------------------------------------------------------------ |
+| `check`                | The run the row rests on, or `null` when nothing checked the event: it has no `check`, or no task waits for it. |
+| `check.ran`            | When the command ran.                                                                      |
+| `check.fresh`          | `true` when it ran in this invocation, `false` when `--every` kept to an earlier run.      |
+| `check.failure`        | `null` when the check ran; else `{reason, exit, message, stderr}`: `reason` is `exit` (a code other than zero, in `exit`), `signal` (a signal ended the command), `timeout`, `output` (a line that is no result of a task given, or too much output) or `spawn` (the command could not be started); `exit` is `null` for every reason but the first; `message` says what went wrong in a few words (`exit code 3`, `ran past its 20 seconds and was stopped`); `stderr` is the end of what the command wrote to standard error. |
+| `waiting[].happened`   | `true`: the check printed the task; `false`: the check ran and did not; `null`: nothing was concluded, since the event has no check or its check failed. |
+| `waiting[].evidence`   | The text the check printed for the task, or `null`.                                        |
+| `happened`, `open`, `failed` | Counts: the waits whose event has happened, every other wait, the checks that failed. |
+| `malformed`            | As in [`events`](#events): the manifests of this tree that could not be read, whose waits are unknown. |
+
+A failed check does not change the exit code, which is `0`. `--brief` shapes the text form
+only: the document is the same. In a tree that declares no events it is
+`{ "declared": false, "events": [], "happened": 0, "open": 0, "failed": 0, "malformed": [] }`.
 
 ### `state`
 
@@ -490,6 +626,7 @@ and `unavailable` are as in the collection object.
 { "id": "billing/invoices", "path": "/Users/you/acme-api/.tasks/.archive/billing/invoices", "tasks": ["billing/invoices"], "left_blocked": ["billing/reminders"] }
 { "id": "billing/invoices", "path": "/Users/you/acme-api/.tasks/.archive/billing/invoices", "removed": ["billing/invoices"], "referenced_by": ["billing/reminders"] }
 { "id": "scratch/try-it", "deleted": true }
+{ "id": "ops/payments", "deleted": true, "kept": ["ops/payments/refunds", "ops/payments/chargebacks"] }
 { "before": "2026-10-02T10:00:00Z", "archived": [ { "id": "billing/invoices", "path": "/Users/you/acme-api/.tasks/.archive/billing/invoices", "tasks": ["billing/invoices"], "left_blocked": [] } ], "skipped": [ { "id": "auth/old", "reason": "dependents", "dependents": ["auth/new"] } ] }
 ```
 
@@ -499,7 +636,9 @@ is the threshold (`null` for all), `archived` the single form's results root by 
 tree order, and `skipped` the roots a refusal kept — its `kind` as `reason`, its other
 details beside it. `restore` prints the restored task object with derived conditions. `purge`
 lists the archived tasks it removed and the live tasks whose references now reach a task
-recreated at that path. `delete` confirms the removal.
+recreated at that path. `delete` confirms the removal; with `--keep-children` it adds
+`kept`, the tasks and groups it left in place beneath the removed task (an empty list when
+nothing lay there), and without the flag the key is absent.
 
 ### `migrate`
 
@@ -529,6 +668,7 @@ recreated at that path. `delete` confirms the removal.
 
 | Field                  | Notes                                                                                   |
 | ---------------------- | --------------------------------------------------------------------------------------- |
+| `dry_run`              | Present, and `true`, under `--dry-run`: the tree was left untouched, and the fields below say what the migration would do. |
 | `tree`                 | The migrated `.tasks/` directory.                                                       |
 | `tasks`, `archived`    | How many live and archived tasks were migrated.                                         |
 | `phases`               | Every v1 phase and its v2 directory name.                                               |
@@ -547,14 +687,21 @@ recreated at that path. `delete` confirms the removal.
 { "installed": true, "file": "/Users/you/acme-api/.claude/settings.json", "actor": "agent", "written": ["SessionStart", "PostToolUse", "SessionEnd"], "kept": ["Stop"] }
 { "path": "/Users/you/acme-api/.tasks/index.md", "written": true }
 { "session": "7f3a", "touched": ["/Users/you/acme-api/.tasks", "/Users/you/backend/.tasks"] }
+{ "shell": "zsh", "script": "#compdef tasks\n…" }
+{ "candidates": [ { "value": "ops/payments/refund-round", "description": "Round refunds to the cent" }, { "value": "api:", "description": "project ../api" } ] }
 ```
 
 In order: `init` (`actors` lists the roster `--actors` wrote, else `null`; `skill` is
 `null` under `--no-skill`), `skill install`,
-`hooks install`, `reindex`, `heartbeat`. `hooks install` names in `written` the events
+`hooks install`, `reindex`, `heartbeat`, `completion <shell>` and
+`completion candidates` (`description` is `null` when there is nothing to say). `hooks install` names in `written` the events
 whose tasks hook it added or replaced and in `kept` those whose tasks hook it left as it
 was; when it wrote nothing, `installed` is `false` and `skipped` is `"exists"`, as for
-`skill install`.
+`skill install`. Under a standing delegation to the actor that the installed `SessionStart` hook
+gives a session, it adds `delegation`: `person` (`git config tasks.actor`), `delegate` (that
+actor), `settings` (the person's own Claude Code settings file), `allow` (the two rules that let
+the actor's commands as the person through) and `missing` (those that file lacks; no other file
+is read); without one the key is absent.
 
 ## Validation, session-check and session-end
 

@@ -3,6 +3,7 @@
   "pages": [
     "agent-protocol",
     "harness",
+    "planning",
     "projects",
     "migration",
     "troubleshooting"

@@ -59,8 +59,8 @@ done. A reference that is not satisfied carries exactly one reason:
 | `not-checked-out`     | is in a listed project whose directory is absent on this machine            | no                |
 | `unsupported-version` | is in a tree of a version this CLI does not support, a v1 tree included     | no                |
 
-Overviews show the reference, with the reason when waiting cannot help:
-`blocked by auth-rework/token-schema`, `blocked by billing/invoices (cancelled)`.
+Overviews show the reference by the shortest name the command line takes for it, with the
+reason when waiting cannot help: `blocked by token-schema`, `blocked by invoices (cancelled)`.
 `validate` reports every reference that can never be satisfied as a warning
 (`unsatisfiable-ref`).
 

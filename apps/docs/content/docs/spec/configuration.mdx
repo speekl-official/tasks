@@ -15,12 +15,20 @@ actors:                          # who tasks may be assigned to
   alice: maintainer; approves plans and does releases
   agent: the coding agent
   codex: { type: agent, description: a second coding agent }
+owners: [alice]                  # people who may write to any task no live claim protects
 docs:                            # where the project's documentation lives
   engineering: docs/engineering
   api: ../api-docs
+events:                          # what a task may wait for outside the tree
+  landing:
+    description: alice commits and opens the pull request; over when it is merged
+    rule: docs/tasks-rules.md
+    check: .tasks/rules/landing.sh
+  answer: a person owes an answer outside the tree
+custom_fields: [review_ticket]   # the project's own frontmatter keys, checked once listed
 projects:                        # aliases for sibling trees
   backend: ../backend
-  cli: ../arkveil-cli
+  cli: ../cli
 ```
 
 | Key | Type | Default | Meaning |
@@ -30,7 +38,10 @@ projects:                        # aliases for sibling trees
 | `session_timeout_minutes` | integer ≥ 1 | 30 | Liveness threshold for claims. |
 | `archive_resolved_after_days` | integer ≥ 1 | none | Resolved subtrees whose root's `updated` is older than this, and that `archive --resolved-before` would take (no open task references them from outside), are reported by validation as not yet archived; `archive --resolved-before` without a value uses it. |
 | `actors` | map actor → one-line description or `null`, or `{ type, description }` | `{}` | The roster: who tasks may be assigned to, each with a line on who they are and a `type`, `person` or `agent`; a bare entry is a person, the name `agent` an agent. See [Actors](/docs/spec/sessions#actors). |
+| `owners` | list of actors | `[]` | The tree's owners: people who may write to any task of it that no live or unknown claim protects, whoever it is assigned to. See [Owners](#owners). |
 | `docs` | map name → relative path | `{}` | Where the project's documentation lives, by name: the locations an agent brings up to date before `done`. See [Documentation](#documentation). |
+| `events` | map name → one-line description or `null`, or `{ description, rule, check }` | absent | The outside events the tree's tasks may wait for, each with its rule in plain words. The key declares by being present, even when it lists nothing. See [Events](#events). |
+| `custom_fields` | list of key names | `[]` | The frontmatter keys of the project's own that manifests may carry beside the defined ten ([Task file](/docs/spec/task-file#serialization)); a name is letters, digits, `_` and `-`, starting with a letter or `_`, and not a defined field. Once any is listed, validation reports a key outside the list as an error and a listed one not at all, and `set` refuses a key outside it; empty or absent, an undefined key is a warning. |
 | `projects` | map alias → relative path | `{}` | See [Projects](/docs/spec/projects). |
 
 Unknown top-level keys MUST be rejected as a usage error. Invalid YAML, or a document that is not
@@ -47,6 +58,32 @@ unlisted. Keys match the actor pattern and MUST be read as the names written (a 
 take for a number or a boolean, `007` or `True`, is refused unquoted); a bare name carries
 `null`. Empty or absent, the roster constrains nothing.
 
+## Owners
+
+`owners` names the people who plan the tree. An owner MAY do what the assignee of an ancestor
+may ([Authorization](/docs/spec/lifecycle#authorization)): transition, and make every other
+write to, any task of the tree that no live or unknown claim protects. That is all the key
+changes. An owner holds nothing: what is ready and for whom, the hold of a claimed or assigned
+task over its subtree, the gates and the preconditions of every command are as they are
+without the key, and a live or unknown claim is protected from an owner as from anyone.
+
+Each entry matches the actor pattern and MUST be a person. An entry that names an actor of
+type `agent` ([Actors](/docs/spec/sessions#actors)) — the name `agent`, or a roster entry
+carrying that type — MUST be rejected as a usage error; the name `agent` is, whatever type
+the roster gives it, since the name is the coding agent's by convention. So MUST an entry
+the roster does not list when the tree has one. The owners of the tree that holds the task
+apply. Empty or absent, the key changes nothing: authorization is the assignee's and the
+ancestors' alone.
+
+<Callout type="info" title="Non-normative">
+  Authority flows down from assigned ancestors, and a flat tree has groups, not epics: the
+  person who assigns a task to the agent is nobody's ancestor, so replanning it would mean a
+  force every time, which teaches forcing. Naming that person an owner states once who plans
+  the tree. An agent among the owners would lift the lock a hand-off to a person puts on the
+  agent, which this convention keeps on purpose; admitting agents later would relax the rule,
+  while withdrawing them would tighten it, so the rule starts strict.
+</Callout>
+
 ## Documentation
 
 `docs` names where the project's documentation lives: each key matches `^[a-z0-9][a-z0-9-]*$`,
@@ -57,3 +94,38 @@ reports them with whether each exists on this machine ([CLI](/docs/spec/cli#comm
 validation reports an absent one as a warning, and the [agent protocol](/docs/spec/agent-protocol#exit)
 says what an agent owes them before `done`. The locations of the tree that holds the task apply.
 Empty or absent, the key asks nothing.
+
+## Events
+
+`events` declares the outside events the tree's tasks may wait for
+([Waits](/docs/spec/lifecycle#waits)): a commit, a merge, a deploy, an answer given outside
+the tree, a third party's reply. This convention knows none of them. Each tree names its own
+and says, in plain words, what counts as the event having happened and what follows.
+
+Each key matches `^[a-z0-9][a-z0-9-]*$`, like a key of `docs`, and MUST be judged as it is
+written: `True`, which YAML reads as `true`, is not the name of an event. A key that a YAML
+parser may read as a number MUST be rejected as a usage error, quoted or not, since a parser
+would change its spelling or its place in the configured order: digits alone (`10`, `001`),
+digits followed by `e` or `e-` and digits (`1e3`, `12e-5`), and `0x`, `0o` or `0b` before
+digits of that base (`0x1f`, `0o17`, `0b101`). A value is a one-line
+description or nothing, or a mapping with `description` and the OPTIONAL `rule` and `check`;
+any other key in it MUST be rejected as a usage error.
+
+- `rule` is where the local rule is written: a path relative to the project root, a file or a
+  directory. An absolute path MUST be rejected as a usage error, as for `docs`. An
+  implementation shows the path, with whether it exists on this machine, and never reads what
+  it names; validation reports an absent one as a warning.
+- `check` is a command of the project that tells whether the event has happened. An event that
+  has one is a **checked** event; one without is reported by an actor. There is no type field:
+  the presence of `check` is the type. Only the `events check` command runs it, and the command
+  a harness's session-start hook runs for the same report (`tasks hooks run SessionStart` in the
+  reference implementation, unless given `--no-check`), as [Checks](/docs/spec/cli#checks)
+  defines; running checks is OPTIONAL, and an implementation
+  that runs none still accepts the key.
+
+The key declares by being present. `events:` with every entry commented out MUST read as
+declared, unlike every other OPTIONAL key, whose null value reads as absent: emptying the list
+therefore releases no waiting task. Only removing the key ends the tree's waits, and the
+`waits` lines of its tasks are then keys of the project's own. In a tree that declares
+`events`, `custom_fields` MUST NOT list `waits`. The events of the tree that holds the task
+apply.

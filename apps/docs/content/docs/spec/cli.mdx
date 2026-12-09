@@ -18,13 +18,39 @@ unspecified and MUST NOT be parsed. `validate` and `session-check` report a fail
 their result document on stdout with exit `4`, not as an error (see
 [their output](/docs/spec/cli#validation-session-check-and-session-end-output)).
 
+An implementation MAY add `ignored` to any document, the error envelope included, beside `error`:
+the arguments the command line carried beyond what the command takes, a list of strings, absent
+when there are none. `show p extra --json` then answers with the task object plus
+`"ignored": ["extra"]`, and a refusal with `{ "error": { … }, "ignored": ["extra"] }`.
+
+A command whose document is a task object, or a collection of them, SHOULD accept `--fields <list>`
+beside `--json`: a comma-separated list of keys, under which each task object carries only those
+keys, in that order (the task objects under `child_tasks` included), and a collection keeps its own keys
+around the trimmed rows. The names are the
+task object's keys (`id`, `situation`, …) and the extras the command adds (`body`, `state`,
+`cascaded`, …); a name no document has is a usage error, raised before any write; a key this
+document happens not to carry is left out. `--fields` without `--json` is a usage error. The whole
+document stays the contract; `--fields` only trims it.
+
 | Code | Name | Meaning |
 | --- | --- | --- |
 | `0` | success | The command completed. An empty result set is success. |
 | `1` | internal | An unexpected failure in the implementation. |
-| `2` | usage | Invalid invocation or configuration: unknown flag, malformed reference, ambiguous suffix, missing required message, invalid `config.yml`, unsupported `version`, a v1 tree for any command that opens it (every command but `migrate`, `skill install` and `hooks install`), an actor or session that does not match its pattern, an actor the tree's roster does not list. |
+| `2` | usage | Invalid invocation or configuration: unknown flag, malformed reference, ambiguous suffix, missing required message, invalid `config.yml`, unsupported `version`, a v1 tree for any command that opens it (every command but `migrate`, `skill install`, `hooks install` and `hooks run`), an actor or session that does not match its pattern, an actor the tree's roster does not list, an event the tree does not list, a command of a [wait](/docs/spec/lifecycle#waits) in a tree that declares no `events`. |
 | `3` | not found | No tree discovered, no task at the given path, a path that exists only under `.archive/`, nothing to take for `claim --next`. |
 | `4` | conflict | The tree's state forbids the command: an illegal transition, an authorization failure, an unsatisfied gate, a missing or present `state.md`, a claim that is live or unknown, an archive with dependents, a cycle, a reserved path, a session check that fails. |
+
+A command that exists to be run by a harness's hook (`hooks run` in the reference
+implementation, see [Harness integration](/docs/spec/harness)) is the one exception to these
+codes. Where it cannot do its work, because it finds no tree or finds one it would refuse (a v1
+tree, an unsupported `version`, an invalid `config.yml`), it MAY print nothing and exit `0`,
+since a hook must not fail a session. It MUST then leave the tree untouched: the refusal comes
+from the first command a caller runs.
+
+An invocation that names no command is outside the table above. An implementation MAY answer it
+with a screen of its own or with its help and exit `0` whatever the tree is: `tasks` alone, where
+no tree is found, prints the help and why there is no status to show, with exit `0`. The
+reference implementation refuses it under `--json` as a usage error (exit `2`).
 
 ## Errors
 
@@ -47,21 +73,24 @@ parsed. `error.details` is OPTIONAL and SHOULD carry the structured facts:
 | Authorization | `claimed_by`, `claimed_session`, `assignee`, `liveness` |
 | Unsatisfied start gate | `blocked_by` with reasons |
 | Unsatisfied finish gate | `open_children`, `finishes_after` with reasons |
-| Cascade over a live or unknown claim | `claims` (id, claimant, session, liveness) |
-| Ancestor in `BACKLOG`, or claimed or assigned | `ancestor` |
+| Cascade over a live or unknown claim | `claims` (id, claimant, session, liveness); under `--dry-run`, `cascaded` too |
+| Ancestor in `BACKLOG`, or claimed, assigned or waiting | `ancestor` |
 | Missing or present `state.md` | `kind` |
 | Ambiguous suffix | `candidates` |
+| No task at the given path, while ids contain the text given | `candidates` |
 | Archive with dependents | `dependents` |
 | An actor the roster does not list | `field`, `value`, `actors`, `file` |
+| A key of the project's own that `custom_fields` does not list | `key`, `custom_fields`, `file` |
+| An event the tree does not list | `field`, `value`, `events`, `file` |
 
 `details.kind` names the refusal in one word, so an agent branches on it rather than on the
 message. A conflict SHOULD carry one of `illegal-transition`, `authorization`, `already-claimed`,
 `start-gate`, `finish-gate`, `held`, `backlog-ancestor`, `backlog-invariant`, `resolved-ancestor`,
 `open-under-resolved`, `malformed`, `malformed-ancestor`, `malformed-descendants`, `cascade-claim`,
-`missing-state`, `present-state`, `state-changed`, `not-assigned`, `not-resolved`,
+`missing-state`, `present-state`, `state-changed`, `body-changed`, `not-assigned`, `not-resolved`,
 `open-descendants`, `dependents`, `descendants`, `history`, `cycle`, `ancestor`, `exists`,
 `reserved`, `path-blocked`, `duplicate`, `collision`, `same-path`, `inside-subtree`,
-`interrupted-move`, `locked`, `editor`; a usage error the option parser raises carries `parser`. A
+`interrupted-move`, `locked`, `editor`, `collection`, `not-waiting`, `project-changed`; a usage error the option parser raises carries `parser`. A
 later revision MAY add kinds; a kind MUST NOT change meaning. A listed project that cannot be
 addressed fails the same way for every command, with `argument`, `project`, `reason`
 (`not-checked-out`, `unresolved-project` or `unsupported-version`) and `dir`, plus `version` and
@@ -97,15 +126,33 @@ A command returning a single task MUST emit at least:
 task belongs to, or `null` for the local tree; ids of foreign tasks in aggregated output MUST be
 qualified as `alias:path`.
 
+When the manifest carries keys this specification does not define ([Serialization](/docs/spec/task-file#serialization)),
+the object MUST carry `custom_fields` after `updated`: those keys in read order, each with its
+value as read. When it carries none, the key MUST be absent, so a tree without keys of its own
+keeps the shape above. An implementation MUST NOT interpret them there any more than in the file.
+In a tree that declares `events`, a task that has a wait MUST carry `waits` after `updated`: the
+mapping of the manifest, `{ "for", "by", "since" }`, with `by` `null` when the wait names nobody.
+A task without a wait, and every task of a tree that does not declare the key, MUST NOT carry
+it, so such a tree keeps the shape above; `--fields` MUST accept `waits` in every tree all the
+same, so that one command line serves every tree. A number YAML reads as infinite or not a number, which JSON cannot carry, comes as the string
+`.inf`, `-.inf` or `.nan`, inside lists and mappings too; YAML `null` stays `null`.
+
 Commands that report state (`show`, `resume`, `ready`, `list`, `tree`, `mine`) MUST add the
 derived conditions: `situation` (the word of the [Situation](/docs/spec/lifecycle#situation) table), `blocked_by` (a
-list of `{ref, reason, status}`; empty for a resolved task), `ready` (for the calling actor), `effective_priority`, `held_by` (the nearest claimed or assigned ancestor — or a malformed one, which holds for all anyone can tell — or `null`; `null` for a resolved task), `started`, `children`
+list of `{ref, task, reason, status}`: the reference as stored, the target as the command line names it, `alias:path` for a listed project and bare for the local tree, or `null` when no alias names its tree, the reason and the target's status; empty for a resolved task), `ready` (for the calling actor), `effective_priority`, `held_by` (the nearest claimed, assigned or waiting ancestor — or a malformed one, which holds for all anyone can tell — or `null`; `null` for a resolved task), `started`, `children`
 (`{open, resolved}`), `active` (an `IN_PROGRESS` descendant exists), `waiting_for`, `closable`,
 `liveness` and `last_seen` (`null` unless the task is `IN_PROGRESS`; `last_seen` is `null` too for a
-claim without a session), and `last_entry`: the task's most recent log entry
+claim without a session), `yours` (how the task is the calling actor's: `this-session` for a claim of this session, a claim
+without a session counting as this session's when the caller has none; `orphaned` for the actor's
+claim whose session is gone; `elsewhere` for the actor's claim in another live session or of unknown
+liveness; `inbox` for an open task assigned to the actor and not claimed by them; `expected` for
+an open task the actor neither claims nor is assigned, whose [wait](/docs/spec/lifecycle#waits)
+names them: a step expected of the actor is on them, whoever may write to the task; else `null`), and `last_entry`: the task's most recent log entry
 in the shape of [log entries](/docs/spec/cli#log-entries) without `task`, or `null`: the task's last
-activity, not a message channel (see [`log.md`](/docs/spec/workspace)). `mine` MUST render
-`last_entry`. `cancel` adds `dependents`: the open tasks,
+activity, not a message channel (see [`log.md`](/docs/spec/workspace)). The document `mine`
+emits MUST carry `last_entry` on every task: that is where an agent's entry step reads it
+([Agent protocol](/docs/spec/agent-protocol#entry)); what an implementation prints of an
+entry for a person is unspecified, like all output without `--json`. `cancel` adds `dependents`: the open tasks,
 qualified by alias where foreign, whose `depends_on` names a task it cancelled (see
 [Cancellation and deletion interaction](/docs/spec/dependencies#cancellation-and-deletion-interaction)). `show` and `resume` SHOULD add `referenced_by`: the live tasks, in
 the local tree and in the trees reachable through `projects:`, whose `depends_on` or
@@ -113,12 +160,27 @@ the local tree and in the trees reachable through `projects:`, whose `depends_on
 the documentation locations the holding tree's `config.yml` lists
 ([Configuration](/docs/spec/configuration#documentation)), in configured order, each as
 `{ "name", "path", "present" }` — the path as configured and whether it exists on this machine —
-and an empty list when none is listed. `show` and `resume` MUST add `body` (the markdown body) and
+and an empty list when none is listed. For a task that has a wait, `show` and `resume` MUST add
+`event`: what the tree declares of the event the wait names — `event`, `listed`, `description`,
+`rule` and `checked`, as a row of the [events object](/docs/spec/cli#events-object) without its
+`waiting` — so that whoever takes the task up reads the local rule with it; the key is absent
+for a task without a wait. `show` and `resume` MUST add `body` (the markdown body) and
 `workspace` (the workspace files present, in reading order); `resume` MUST add `ancestors`
 (`{ "id", "title", "status", "workspace" }`, outermost first), `child_tasks` (the children as task
 objects) and `state` (`state.md` in full, or `null`), leaving a malformed ancestor or child out of
 these lists. A transition adds `cascaded` (the ids a cascade reached) and `holds` (the open
-descendants the task now holds) where they apply.
+descendants the task now holds) where they apply. A dry run of `defer`, `schedule` or `cancel`
+(`--dry-run`) answers as the real run would: when that would succeed, the task object as it
+stands with `dry_run: true` and `cascaded`, the tasks the cascade would reach (`cancel` adds
+`dependents` as above); when it would be refused, the same refusal. A refusal met once the
+task's status allows the command — of authorization, of a `BACKLOG` ancestor, of a claim the
+cascade would cross — carries `cascaded` in its `details`; an earlier one starts no cascade
+and is the real run's, unchanged. A dry run MUST do what the real run does up to its first write
+into the tree: touch the session's file as any command does (see
+[Heartbeats](/docs/spec/sessions#heartbeats)), take the [tree lock](/docs/spec/layout#concurrency)
+and read the tree again inside it, and make every check; it MUST then write nothing into the tree.
+So a lock another command holds past the wait refuses the dry run as it refuses the real run
+(`locked`).
 
 ## Collection object
 
@@ -132,8 +194,12 @@ manifest could not be parsed (see [Structure](/docs/spec/task-file#structure)); 
 `{ "alias", "reason" }` for every listed project the query could not read — `not-checked-out`,
 `unresolved-project` or `unsupported-version` — so an empty project is told from an unread one.
 `tree` emits this same object: a flat
-list in which every task carries `parent`; nesting is how the human-readable rendering presents
-it, not a property of the JSON.
+list in which every task carries `parent`; the nesting and the lines that name a group or a
+project are how the human-readable rendering presents it, not a property of the JSON.
+An implementation MAY add `notices` to the object `mine` emits: what its own setup in the
+project needs from a person (see [Harness integration](/docs/spec/harness)), a list of
+`{ "kind", "message", "command" }`. When there is none the key MUST be absent, so the object
+keeps the shape above.
 
 ## Log entries
 
@@ -152,11 +218,117 @@ with its alias for a foreign tree, `via` and `session` are `null` when the headi
 ```
 
 `actor` and `via` are the caller's identity as `init` reports it. `actors` lists the roster in its
-configured order, then by name every other actor an open task of the spanned trees names, and the
-caller; each row carries `type` (`person` or `agent`, see [Actors](/docs/spec/sessions#actors)),
+configured order, then by name every other actor an open task of the spanned trees names — as
+claimant, assignee or the actor its wait names — and the caller; each row carries `type`
+(`person` or `agent`, see [Actors](/docs/spec/sessions#actors)),
 `description` (the roster's line, or `null`), `listed`, and the open tasks the actor is `claimed`
-on and `assigned` to. `projects` and `unavailable` are as in the
-[collection object](/docs/spec/cli#collection-object).
+on and `assigned` to. In a tree that names [owners](/docs/spec/configuration#owners), every
+row carries `owner` as well, `true` for an owner, and an owner no other rule lists gets a row;
+in a tree that names none the key MUST be absent, so its rows keep the shape above. `projects`
+and `unavailable` are as in the [collection object](/docs/spec/cli#collection-object). A task
+whose manifest cannot be read counts for no actor, so the counts leave it out: when the spanned
+trees hold such a manifest the object MUST carry `malformed`, listed as in the collection object;
+when every manifest reads the key is absent, and the object keeps the shape above.
+
+## Events object
+
+```json
+{ "declared": true, "events": [ { "event": "landing", "listed": true, "description": "alice commits and opens the pull request; over when it is merged", "rule": { "path": "docs/tasks-rules.md", "present": true }, "checked": true, "waiting": [ { "id": "payments/refund-rounding", "title": "Round refunds to the cent", "situation": "pending", "by": "alice", "since": "2026-11-25T23:48:15Z" } ] } ], "malformed": [] }
+```
+
+`declared` says whether the tree's configuration has the `events` key. `events` lists the
+declared events in configured order, each with its `description` (or `null`), its `rule` — the
+path as configured and whether it exists on this machine, or `null` — whether it is `checked`
+(it has a `check`), and `waiting`: the open tasks whose wait names it, oldest wait first, each
+with its `id`, `title` and `situation`, the actor the wait names (`by`, or `null`) and `since`.
+An event that a task still waits for although the configuration no longer lists it follows the
+listed ones, by name, with `listed: false`. `malformed` lists, as in the
+[collection object](/docs/spec/cli#collection-object), the manifests of the local tree that could
+not be parsed, since a task among them may wait; it is empty in a tree that does not declare
+`events`. The object describes the local tree: each tree declares its events for itself.
+
+## Checks
+
+An event's `check` ([Events](/docs/spec/configuration#events)) is a command of the project that
+tells, for the tasks that wait for the event, whether it has happened. Running checks is
+OPTIONAL: an implementation that will not execute a project's commands MUST still accept the
+key and report the waits. An implementation that runs them MUST run them only for `events check`
+and for a command that exists to be run by a harness's hook when a session starts and prints
+that report (`hooks run SessionStart` in the reference implementation, see
+[Harness integration](/docs/spec/harness)): no
+other command executes anything a tree names, so reading a tree never runs code from it. A
+check is code of the repository, trusted as its hooks are.
+
+For each checked event that at least one open task waits for, `events check` runs the event's command
+once:
+
+- through the shell, with the project root as the working directory;
+- with those tasks on standard input, as a JSON array of
+  [task objects](/docs/spec/cli#task-object) with derived conditions, oldest wait first, so that
+  the command reads each task's `waits` and the project's own keys in `custom_fields`;
+- for no longer than a time limit that applies to each command: a few tens of seconds at most
+  by default, which the caller MAY change (`--timeout <seconds>`), so that a check that hangs
+  cannot hold up a session start.
+
+The command prints one line for each task whose event has happened: the task's id, a tab, and
+the evidence as one line of text. A task it does not print is still waiting. Exit code `0`
+means the check ran. Any other exit code, a run past the time limit, or a line that is not such
+a result for one of the tasks given means the check **failed**: the report MUST say so, with
+what the command wrote to standard error, and MUST conclude nothing about the event's tasks. A
+failed check is part of the report: the exit code of `events check` is `0` unless the invocation
+itself is invalid.
+
+A check reports and nothing more. `events check` MUST NOT change the tree: no transition, no log
+entry, no field. Since it only reports, a working copy that cannot be written MUST still get the
+report: there a failure to write what is kept under `.locks/`, the session's heartbeat
+([Heartbeats](/docs/spec/sessions#heartbeats)) included, is ignored. Whoever reads the report
+ends the wait, with the evidence in the message ([Waits](/docs/spec/lifecycle#waits)).
+
+`--every <age>` takes a duration in the grammar of `--since` (`12h`) and spares a command a
+run when its last run in this working copy is younger than that and covered every task that
+waits for its event now; the results kept from that run are then reported. An implementation
+that offers it keeps under `.locks/` ([Directory layout](/docs/spec/layout)) the last run of
+each event's command: when it ran, whether it failed, and its result for each task, by the
+task's id and the `since` of its wait. A wait set after that run, or ended and set again, is
+not covered and forces a run. The `since` alone does not tell two waits apart: timestamps carry
+seconds, so a wait whose `since` is not earlier than the run counts as set after it; and a
+clock that was set back gives a later wait the `since` of an earlier one, so a result stands
+only while the task's manifest and log are as that run read them, and any write of them since
+forces a run. A failed run is kept too and reported as failed until the
+interval has passed, so that a check that hangs or cannot reach its source costs its time once
+in an interval and not at every session start. Without the option every command runs. What is
+kept spares a run and holds no truth, as nothing outside the committed tree does
+([Overview](/docs/spec)): a task waits until an actor ends its wait, whatever a kept result
+says.
+
+## Check report
+
+```json
+{ "declared": true, "events": [ { "event": "landing", "listed": true, "description": "alice commits and opens the pull request; over when it is merged", "rule": { "path": "docs/tasks-rules.md", "present": true }, "checked": true, "check": { "ran": "2026-11-28T09:14:00Z", "fresh": true, "failure": null }, "waiting": [ { "id": "payments/refund-rounding", "title": "Round refunds to the cent", "situation": "pending", "by": "alice", "since": "2026-11-25T23:48:15Z", "happened": true, "evidence": "merged as abc123 (#12)" } ] } ], "happened": 1, "open": 0, "failed": 0, "malformed": [] }
+```
+
+`declared` is as in the [events object](/docs/spec/cli#events-object). `events` lists the events
+that open tasks wait for, in that object's order, or the events the invocation named, in the
+order given; each is a row of that object with two additions. `check` is the run the row rests
+on: `ran`, when the command ran; `fresh`, `false` when the result is one kept from an earlier
+run; and `failure`, `null` when the check ran, else `{ reason, exit, message, stderr }`, where
+`reason` is `exit` (with the code in `exit`, which is otherwise `null`), `signal` (a signal
+ended the command), `timeout`, `output` or `spawn` (the command could not be started), `message`
+says what went wrong in a few words and `stderr` is the end of what the command wrote to
+standard error. `check` is `null` when nothing checked the
+event: it has no check, no task waits for it, or the implementation runs none. Each task under
+`waiting` adds `happened` — `true` when the check printed it, `false` when the check ran and
+did not, `null` when nothing was concluded — and `evidence`, the text the check printed for
+it, or `null`. `happened`, `open` and `failed` count the waits whose event has happened, every
+other wait, and the checks that failed. `malformed` is that of the events object. Like the
+events object, the report describes the local tree.
+
+`--brief` is the short text form a session start prints
+([Harness integration](/docs/spec/harness)): one line for each wait whose event has happened,
+with the task's id and the evidence; one for each failed check; the number of waits still
+open; a line that says how many manifests could not be read, when any could not; and no output
+at all where no task waits and every manifest was read. It shapes the output for a person or an agent,
+which is not contract; `--json` carries the whole report whatever the form.
 
 ## Commands
 
@@ -169,19 +341,23 @@ directory for [discovery](/docs/spec/layout#discovery).
 | Command | Behaviour |
 | --- | --- |
 | `init` | Scaffold a tree: `config.yml` with `version: 2`, `README.md`, `.gitignore`. The caller asks before creating; the command never prompts. Print the resolved actor; MAY write the roster on request (`--actors`). |
-| `new <path> <title…> [--backlog] [--assign <actor>] [--priority <level>]` | Create a task; groups on demand; an existing group at the path becomes the task; refuse an existing task, a resolved parent, a reserved path; `--assign` names a listed actor when the tree lists actors. |
-| `show <task> [--archived]` | The task object with derived conditions and the body; `--archived` reads a task under `.archive/` by its former path in full, the object carrying `archived: true`. |
-| `resume <task>` | The task object; one line per ancestor (id, title, status, workspace files); children with statuses and conditions; the workspace file list; the documentation locations `config.yml` lists, each with whether it exists here; `state.md` in full; the last log entry. |
-| `ready [--scope <path>] [--all] [--local]` | The ready set for the calling actor in ready order: effective priority, `PAUSED` first, oldest first. |
-| `mine [--as <actor>] [--local]` | Open tasks whose assignee or claimant is the actor, each with its situation, liveness and last log entry. |
+| `new <path> <title…> [--backlog] [--assign <actor>] [--priority <level>] [--description <text>] [--edit]` | Create a task; groups on demand; an existing group at the path becomes the task; refuse an existing task, a resolved parent, a reserved path; `--assign` names a listed actor when the tree lists actors; `--description` writes the text under `## Description`, and `--edit` opens the new task's body in the caller's editor as `edit` does. |
+| `edit <task> [--force]` | OPTIONAL: open the body of `task.md` in the caller's editor and write back what it saved ([Body](/docs/spec/task-file#body)); refuse, as a conflict of its own kind, when the body changed meanwhile; no transition; authorized as every other write, and a forced edit is recorded in the log. |
+| `show <task> [--archived]` | The task object with derived conditions and the body, and for a waiting task the wait with the event's description and rule; `--archived` reads a task under `.archive/` by its former path in full, the object carrying `archived: true`. |
+| `resume <task>` | The task object; its body, the definition; one line per ancestor (id, title, status, workspace files); children with statuses and conditions; the workspace file list; the documentation locations `config.yml` lists, each with whether it exists here; for a waiting task, the wait with the event's description and its rule, with whether that file exists here; `state.md` in full; the last log entry. |
+| `ready [--scope <path>] [--all] [--local] [--priority <level>] [--ids full\|short]` | The ready set for the calling actor in ready order: effective priority, `PAUSED` first, oldest first; `--priority <level>` keeps the tasks whose effective priority is at least that level; `--ids short` names each task, in the output for a person, by the shortest name the command line accepts for it instead of its id in full, and leaves the JSON as it is. |
+| `mine [--as <actor>] [--local] [--ids full\|short]` | What is on the actor: the open tasks whose assignee or claimant they are and, in a tree that declares `events`, the ones whose wait names them (the tasks whose `yours` is not `null`), each with its situation and liveness; a wait that names nobody is in nobody's `mine`; its JSON carries each task's last log entry as `last_entry`; `--ids` as for `ready`. |
 | `actors [--local]` | OPTIONAL, RECOMMENDED: the actors `config.yml` lists, each with its description and its open tasks, then every other actor an open task names, and the caller: the [actors object](/docs/spec/cli#actors-object). |
-| `list [--<situation>] [--active] [--depth <n> \| --top]`, `tree [--depth <n> \| --top]` | Overviews by [situation](/docs/spec/lifecycle#situation); `list` filters by situation (`--parked`, `--blocked`, `--waiting`, …) and by the `active` label (`--active`: an `IN_PROGRESS` task beneath); `tree` nests by containment in its human output and renders `finishes_after` entries under their task, tagged with their project; its JSON is the flat [collection object](/docs/spec/cli#collection-object). `--depth <n>` keeps the tasks whose containment depth is at most *n*, a task's depth being one more than the number of task ancestors it has within the scope (a listed tree counts from its root); `--top` is `--depth 1`: the tasks with no task ancestor there. |
-| `schedule`, `defer`, `claim [--next [--scope <path>]]`, `pause -m`, `release`, `done -m`, `cancel -m`, `reopen -m`, `handoff <actor> -m`, `assign <actor>`, `unassign`, `priority <level>` | The [transitions](/docs/spec/lifecycle#transitions); `--force` as defined under [Force](/docs/spec/lifecycle#force). |
+| `events` | OPTIONAL, RECOMMENDED: the outside events `config.yml` declares, each with its description, its rule and whether it has a check, and the open tasks that wait for it, oldest first: the [events object](/docs/spec/cli#events-object). It reads the local tree and executes nothing; in a tree that declares no `events` it lists none and succeeds. |
+| `events check [<event>…] [--every <age>] [--timeout <seconds>] [--brief]` | OPTIONAL, a subcommand of `events`: every open wait of the local tree by event and, for an event that has a `check`, whether the event has happened for each task that waits for it: the [check report](/docs/spec/cli#check-report). It runs the command of each checked event that a task waits for, as [Checks](/docs/spec/cli#checks) defines, and changes nothing in the tree; an event without a check is reported with its waits as recorded. `<event>…` keeps the report to the events named, each one the tree lists or a task waits for; `--every <age>` keeps to a command's last run while it is younger than that and covers every task waiting now; `--timeout <seconds>` sets how long each command may run; `--brief` prints the short text form. A failed check is part of the report and the exit code is `0`; in a tree that declares no `events` it reports nothing and succeeds. |
+| `list [--<situation>] [--active] [--priority <level>] [--updated-before <when>] [--created-since <when>] [--where <key>[=<value>] …] [--event <name>] [--sort created\|updated] [--reverse] [--depth <n> \| --top] [--ids full\|short]`, `tree [--sort created\|updated] [--reverse] [--depth <n> \| --top]` | Overviews by [situation](/docs/spec/lifecycle#situation); `list` filters by situation (`--parked`, `--blocked`, `--waiting`, …), by the `active` label (`--active`: an `IN_PROGRESS` task beneath), by effective priority (`--priority <level>`: that level or above, narrowing what the other filters select) and by time (`--updated-before`, `--created-since`: bounds in the grammar of `--since`, narrowing likewise) and by the project's own keys (`--where <key>`: the tasks that carry the key; `--where <key>=<value>`: that carry it with a scalar whose text, as the value reads, is the value, so `pr: 12` and `pr: "12"` both match `pr=12`, a number written `1.50` matches `1.5`, and a list or a mapping matches only the form without a value; repeatable, each narrowing likewise; a name that is not a possible key of the project's own, a defined field among them, is a usage error) and by the wait (`--event <name>`: the tasks whose [wait](/docs/spec/lifecycle#waits) names that event, whatever their situation, a deferred one included, where `--pending` selects the situation alone; narrowing likewise; a name the tree does not list is no error, since a wait may outlive its entry); `--sort created\|updated` orders by that timestamp, newest first, `--reverse` oldest first, among siblings in `tree`; `tree` nests by containment in its human output, gathers two or more siblings that share a group directory or a project alias under one line naming it (`ops/`, `api:`), and renders `finishes_after` entries under their task, tagged with their project; its JSON is the flat [collection object](/docs/spec/cli#collection-object). `--depth <n>` keeps the tasks whose containment depth is at most *n*, a task's depth being one more than the number of task ancestors it has within the scope (a listed tree counts from its root); `--top` is `--depth 1`: the tasks with no task ancestor there. `--ids` on `list` as for `ready`. |
+| `schedule [--dry-run]`, `defer [--dry-run]`, `claim [--next [--scope <path>]]`, `pause -m [--until <event> [--by <actor>]]`, `release`, `done -m`, `cancel -m [--dry-run]`, `reopen -m`, `handoff <actor> -m`, `assign <actor>`, `unassign`, `priority <level>`, `wait <event> [--by <actor>]`, `unwait -m` | The [transitions](/docs/spec/lifecycle#transitions); `--force` as defined under [Force](/docs/spec/lifecycle#force); `--dry-run`, on the three that cascade, performs every check under the tree lock, writes nothing into the tree and exits with the code the real run would have. `wait`, `unwait` and `pause --until` set and end a [wait](/docs/spec/lifecycle#waits), in a tree that declares `events`; `--by` names the actor expected to make the event happen; `wait` takes `-m` and REQUIRES it when it replaces a wait for another event or actor. |
 | `dep add\|rm\|list <task> [<ref>…]` and `after add\|rm\|list <task> [<ref>…]` | Edit and inspect `depends_on` and `finishes_after` with the [mutation constraints](/docs/spec/dependencies#cycles); `<ref>` resolves like `<task>` ([addressing](/docs/spec/identity#command-line-addressing)) and is stored in full. |
+| `set <task> <key>=<value>…`, `unset <task> <key>…` | OPTIONAL, RECOMMENDED: write and remove keys of the project's own ([Serialization](/docs/spec/task-file#serialization)), every pair or key of one call in one write and one log entry (`set: branch=feature-x pr=12`, `unset: pr`); authorized as every other write, a forced one recorded in the log. A key is a name `custom_fields` could list; a defined field is a usage error that names the command that writes it, or says that the implementation maintains it. `set` writes each value as a string and refuses an empty value or one with a line break (usage), a key outside `custom_fields` when the configuration lists any (usage), and the replacement of a list or a mapping (conflict, `collection`); `unset` removes any key of the project's own, listed or not. A call that would change nothing writes nothing and succeeds. |
 | `move <task\|group> <destination>` | Relocate with reference rewriting in this tree and in listed trees; list the trees it could not write and the references it could not rewrite. |
 | `archive <task> [--force]`, `archive --resolved-before [<when>] \| --all-resolved`, `restore <path>`, `purge <path>` | Archive a resolved subtree, or every resolved subtree of this tree whose root was resolved before a time (a timestamp, a date or a duration back from now), skipping and naming the roots open tasks reference; restore one to a free path, never under a resolved parent; purge an archive entry (see [`.archive/`](/docs/spec/layout#archive)). |
-| `delete <task>` | OPTIONAL: remove a never-worked task without archiving it, under the conditions in [`.archive/`](/docs/spec/layout#archive). |
-| `log <task> "<text>"`, `log <task> [--archived]`, `log --since <duration\|timestamp> [--local] [--archived]` | Append a narrative entry; print one task's entries; list entries across the tree(s) by time as [log entries](/docs/spec/cli#log-entries), the archive's included on request. |
+| `delete <task> [--keep-children]` | OPTIONAL: remove a never-worked task without archiving it, under the conditions in [`.archive/`](/docs/spec/layout#archive); `--keep-children` removes such a task alone and leaves what lies beneath it in place, in a group again. |
+| `log <task> "<text>"`, `log <task> [--since <when>] [--actor <actor>] [--archived] [--oneline]`, `log --since <duration\|timestamp> [--actor <actor>] [--scope <path>] [--local] [--archived] [--oneline]` | Append a narrative entry; print one task's entries, since a time or one actor's on request; list entries across the tree(s) by time as [log entries](/docs/spec/cli#log-entries), narrowed on request to one actor's and to a scope (a task or group path of the local tree and everything beneath it, which keeps the listing to that tree), the archive's included on request; `--oneline` prints a listing one line per entry for a person and leaves the JSON as it is. |
 | `note <task> "<text>"` | Append a dated, attributed note under `## Notes` of the task's body — an input for whoever works on it next — and log it as `note`; no transition, no authorization (see [Body](/docs/spec/task-file)). |
 | `state <task> [--edit]` | OPTIONAL, RECOMMENDED: replace `state.md` with standard input, or open it in the caller's editor with `--edit`; no transition, no log entry (see [`state.md`](/docs/spec/workspace#statemd)). |
 | `heartbeat` | Touch the current session's registry file; usage error without a session. |
@@ -189,7 +365,8 @@ directory for [discovery](/docs/spec/layout#discovery).
 | `session-check [--as <actor>]` | The [exit invariant](/docs/spec/sessions#session-check); exit `4` on violations. |
 | `validate [--fix]` | The [validation](/docs/spec/task-file#validation) findings; `--fix` regenerates `index.md` only. |
 | `reindex` | Regenerate `index.md`. |
-| `migrate [<alias>] [--map OLD=NEW …] [--map-phase OLD=NEW …]` | The one-time [upgrade from v1](/docs/spec/migration) of this tree, or of a listed project. |
+| `migrate [<alias>] [--dry-run] [--map OLD=NEW …] [--map-phase OLD=NEW …]` | The one-time [upgrade from v1](/docs/spec/migration) of this tree, or of a listed project; `--dry-run` performs every check under the tree's lock and reports the plan without writing into the tree. |
+| `completion <zsh\|bash\|fish>` | OPTIONAL: print a completion script for that shell: commands, options, task ids as the command line takes them, group paths, actors, priority levels and keys of the project's own. The script asks the implementation for candidates (`completion candidates -- <words…>`), a call that writes nothing beyond the heartbeat of a known session. |
 
 ## Validation, session-check and session-end output
 

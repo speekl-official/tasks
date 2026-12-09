@@ -57,8 +57,14 @@ Paragraphs marked **Non-normative** are explanation, not requirement.
 - **Actor** — an identity string, opaque to implementations: a person, an agent, a tool.
   **Session** — a token identifying one run of an agent, opaque likewise; both follow the pattern
   under [Actors](/docs/spec/sessions#actors). **Claimant** — the actor working on a task right now. **Assignee** —
-  the actor a task waits on: who must act on it next, and who alone may transition it while it is
-  not claimed.
+  the actor a task waits on: who must act on it next. While the task is not claimed, it is
+  transitioned only by the assignee, the assignee of an ancestor, or an owner of the tree
+  ([Authorization](/docs/spec/lifecycle#authorization)). **Owner** — a person the tree's
+  configuration names among its `owners`.
+- **Event** — something that happens outside the tree and that a task may wait for: a merge, an
+  answer given elsewhere, a third party's reply. A tree declares its events in its
+  configuration ([Events](/docs/spec/configuration#events)). **Wait** — the record, on a task,
+  that it waits for one of them ([Waits](/docs/spec/lifecycle#waits)).
 - **Start gate** — the conditions under which a task may be claimed. **Finish gate** — the
   conditions under which a task may be done. **Situation** — the one word an overview says about
   a task, computed from its status and its surroundings (see [Situation](/docs/spec/lifecycle#situation)).
@@ -77,7 +83,9 @@ with v1 (the layout, the identity model and the lifecycle changed); a v1 tree is
 see [Migration from v1](/docs/spec/migration). On a v1 tree a v2 implementation MUST refuse every
 command that reads or writes the tree except `migrate`, as a usage error that names the upgrade;
 a command that only installs tooling beside the tree (`skill install`, `hooks install`) MAY
-proceed without touching it. An implementation that
+proceed without touching it, and a command that exists to be run by a harness's hook
+(`hooks run`) MAY do nothing there and succeed in place of the error
+([Streams, structured output, exit codes](/docs/spec/cli#streams-structured-output-exit-codes)). An implementation that
 encounters a `version` it does not support MUST refuse to operate on the tree.
 
 Within v2: fields and configuration keys MAY be added by a later revision. An implementation MUST
@@ -87,6 +95,21 @@ revisions loses nothing; validation reports such a key as a warning. A configura
 implementation does not know is a usage error (see [Configuration](/docs/spec/configuration)), so an older
 implementation refuses a newer tree rather than misreading it. Field meanings MUST NOT change,
 fields MUST NOT be removed, constraints MAY be relaxed but MUST NOT be tightened.
+
+The `owners` key of [Configuration](/docs/spec/configuration#owners) is such a relaxation.
+`assignee` still means what it meant, the actor who must act on the task next; a tree that
+names owners lets them write to the task as well, and a tree without the key is authorized as
+before.
+
+The `events` key of [Configuration](/docs/spec/configuration#events) is an addition. A tree
+that declares it gains the field `waits` ([Fields](/docs/spec/task-file#fields)), the situation
+`pending` and the rules under [Waits](/docs/spec/lifecycle#waits): a waiting task is not
+ready, holds its subtree, and is claimed only with a message. None of this tightens a
+constraint on anything that existed. The rules bind only a task that carries the new field;
+the field is defined only in a tree that declares the key; and an implementation that does
+not know the key refuses the tree, as the paragraph above requires, rather than show a waiting
+task as ready. A tree without the key is read and written exactly as before, and the name
+`waits` is there one more key of the project's own.
 
 ## Design constraints
 
@@ -113,8 +136,9 @@ These are the properties the rest of the specification exists to preserve.
 <Callout type="info" title="Non-normative">
   v1 made statuses configurable and bound commands to "roles" because it had no
   hierarchy: every workflow stage had to be a status. v2 has children for stages that are work,
-  `PAUSED` + `assignee` for stages that are waiting on a person, and `state.md` for narrative
-  sub-state, so the lifecycle can be fixed. A fixed vocabulary reads the same in every project,
+  `PAUSED` + `assignee` for stages that are waiting on a person, a wait for stages that depend
+  on something outside the tree, and `state.md` for narrative sub-state, so the lifecycle can
+  be fixed. A fixed vocabulary reads the same in every project,
   greps without configuration, needs no foreign configuration to judge a cross-repository
   dependency, and lets an agent skill skip reading configuration altogether.
 </Callout>

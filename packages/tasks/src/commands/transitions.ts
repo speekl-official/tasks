@@ -10,11 +10,18 @@ import {
   transitionJson,
 } from "../core/transitions.js";
 import type { TransitionCommand } from "../core/types.js";
+import { agoText } from "../core/time.js";
 import { TaskError } from "../errors.js";
-import { emitJson, renderTransitionResult, ui, writeOut } from "../output.js";
+import {
+  emitTaskJson,
+  renderTransitionResult,
+  ui,
+  writeOut,
+} from "../output.js";
+import { FIELDS_FLAG, FIELDS_HELP } from "./options.js";
 
 /**
- * The twelve transition commands of the spec's table. Each is a thin shell
+ * The transition commands of the spec's table. Each is a thin shell
  * over `core/transitions.ts`: parse, open the workspace, run the engine,
  * print the task object (with its derived conditions) or a one-line summary.
  */
@@ -22,6 +29,12 @@ import { emitJson, renderTransitionResult, ui, writeOut } from "../output.js";
 interface TransitionFlags {
   message?: string;
   force?: boolean;
+  /** `defer`, `schedule` and `cancel` only. */
+  dryRun?: boolean;
+  /** `pause` only: the outside event the paused task waits for. */
+  until?: string;
+  /** `wait` and `pause --until`: who is expected to make the event happen. */
+  by?: string;
   json?: boolean;
 }
 
@@ -39,6 +52,10 @@ interface Spec {
   value?: { name: string; description: string };
   /** What `--force` lifts on this command, and what it never does. */
   force: string;
+  /** The command reaches its subtree, so it takes `--dry-run`. */
+  cascades?: true;
+  /** Options of its own, beside the ones every transition takes. */
+  options?: ReadonlyArray<readonly [flags: string, description: string]>;
 }
 
 const TASK_HELP =
@@ -53,7 +70,11 @@ const MESSAGE_REQUIRED: ReadonlySet<string> = new Set([
   "cancel",
   "reopen",
   "handoff",
+  "unwait",
 ]);
+
+const BY_HELP =
+  "the actor expected to make the event happen; it names them and gives them no right over the task";
 
 const SPECS: readonly Spec[] = [
   {
@@ -61,6 +82,7 @@ const SPECS: readonly Spec[] = [
     description:
       "schedule a BACKLOG task: PAUSED when it has a state.md, else TODO; its BACKLOG descendants come with it",
     force: `${AUTHORIZATION_FORCE}; never a BACKLOG ancestor`,
+    cascades: true,
   },
   {
     name: "defer",
@@ -68,12 +90,20 @@ const SPECS: readonly Spec[] = [
       "defer a TODO or PAUSED task to BACKLOG with every open descendant; state.md and assignees are kept",
     force:
       "override the authorization rules and the refusal to reach a live or unknown claim (logged as forced)",
+    cascades: true,
   },
   {
     name: "pause",
     description:
-      "pause a task you are working on (IN_PROGRESS → PAUSED); needs its state.md and a message",
+      "pause a task you are working on (IN_PROGRESS → PAUSED); needs its state.md and a message; --until <event> makes it wait for an outside event instead of going back to ready",
     force: `${AUTHORIZATION_FORCE}; never the state.md rule`,
+    options: [
+      [
+        "--until <event>",
+        "an outside event the tree declares under events: the paused task waits for it, out of ready, and stays writable by whoever could write to it",
+      ],
+      ["--by <actor>", `with --until: ${BY_HELP}`],
+    ],
   },
   {
     name: "release",
@@ -94,6 +124,7 @@ const SPECS: readonly Spec[] = [
       "cancel a task and every open descendant, and list the dependents it strands",
     force:
       "override the authorization rules and the refusal to reach a live or unknown claim (logged as forced)",
+    cascades: true,
   },
   {
     name: "reopen",
@@ -127,6 +158,23 @@ const SPECS: readonly Spec[] = [
     value: { name: "level", description: "urgent, high, normal or low" },
     force: AUTHORIZATION_FORCE,
   },
+  {
+    name: "wait",
+    description:
+      "make an open task that nobody claims wait for an outside event the tree declares: it leaves ready and holds its subtree, and who may write to it does not change; replacing a wait for another event or actor ends it and needs a message",
+    value: {
+      name: "event",
+      description: "the event, as config.yml lists it under events:",
+    },
+    force: `${AUTHORIZATION_FORCE}; never the message a replaced wait needs`,
+    options: [["--by <actor>", BY_HELP]],
+  },
+  {
+    name: "unwait",
+    description:
+      "end a task's wait: the event happened, or the wait no longer applies; needs a message with the evidence",
+    force: `${AUTHORIZATION_FORCE}; never the message`,
+  },
 ];
 
 /** Every transition command, in the order of the spec's table. */
@@ -141,8 +189,11 @@ export function transitionCommands(): Command[] {
 }
 
 function messageHelp(name: string): string {
-  return MESSAGE_REQUIRED.has(name)
-    ? "the note for the log, required: what happened and what comes next"
+  if (MESSAGE_REQUIRED.has(name)) {
+    return "the note for the log, required: what happened and what comes next";
+  }
+  return name === "claim"
+    ? "a note for the log entry; required when the task waits for an outside event, as the reason work resumes"
     : "a note for the log entry";
 }
 
@@ -157,14 +208,22 @@ function withCommonOptions(command: Command, force: string): Command {
     .option("-m, --message <text>", messageHelp(command.name()))
     .option("--force", force)
     .option("--json", "emit machine-readable JSON")
+    .option(FIELDS_FLAG, FIELDS_HELP)
     .configureHelp({ showGlobalOptions: true })
     .exitOverride();
 }
+
+const DRY_RUN_HELP =
+  "run every check and name the tasks the cascade would reach, writing nothing; exits with the code the real run would have";
 
 function standardCommand(spec: Spec): Command {
   const command = new Command(spec.name)
     .description(spec.description)
     .argument("<task>", TASK_HELP);
+  if (spec.cascades === true) command.option("--dry-run", DRY_RUN_HELP);
+  for (const [flags, description] of spec.options ?? []) {
+    command.option(flags, description);
+  }
   if (spec.value === undefined) {
     withCommonOptions(command, spec.force).action(
       async (task: string, flags: TransitionFlags, self: Command) => {
@@ -201,6 +260,9 @@ async function runTransition(
     value,
     message: flags.message,
     force: flags.force,
+    dryRun: flags.dryRun,
+    until: flags.until,
+    by: flags.by,
   });
   report(context, result);
 }
@@ -277,16 +339,51 @@ const FIELD_COMMANDS: ReadonlySet<string> = new Set([
   "assign",
   "unassign",
   "priority",
+  "wait",
+  "unwait",
 ]);
 
+/** Whose claim the takeover ended; the token and the timestamp are in the log. */
 function supersededText(claim: SupersededClaim): string {
-  const session = claim.session === null ? "" : ` s:${claim.session}`;
-  return `superseded ${claim.claimant}${session} on ${claim.id} (${claim.liveness}, last seen ${claim.last_seen ?? "unknown"})`;
+  const seen =
+    claim.last_seen === null
+      ? claim.liveness
+      : `${claim.liveness}, last seen ${agoText(claim.last_seen)}`;
+  return `superseded ${claim.claimant} on ${claim.id} (${seen})`;
+}
+
+/** A dry run for a person: what the command would do, and that it did not. */
+function reportDryRun(result: TransitionResult): string {
+  const cascaded = result.cascaded ?? [];
+  const lines = [
+    ui.info(
+      `${result.command} ${result.task.id} would go ${result.from} → ${result.to}; dry run, nothing was written`,
+    ),
+    cascaded.length === 0
+      ? `  ${ui.dim("it would reach no other task")}`
+      : `  would cascade to ${cascaded.join(", ")}`,
+  ];
+  if (result.dependents !== null && result.dependents.length > 0) {
+    lines.push(
+      `  ${ui.warn(`would strand dependents: ${result.dependents.join(", ")}`)}`,
+    );
+  }
+  for (const claim of result.superseded) {
+    lines.push(`  ${ui.dim(`would have ${supersededText(claim)}`)}`);
+  }
+  if (result.forced) {
+    lines.push(`  ${ui.warn("forced: without --force this is refused")}`);
+  }
+  return lines.join("\n");
 }
 
 function report(context: CommandContext, result: TransitionResult): void {
   if (context.json) {
-    emitJson(transitionJson(result));
+    emitTaskJson(context, transitionJson(result));
+    return;
+  }
+  if (result.dryRun) {
+    writeOut(reportDryRun(result));
     return;
   }
   const field = FIELD_COMMANDS.has(result.command);
@@ -305,7 +402,14 @@ function report(context: CommandContext, result: TransitionResult): void {
   for (const claim of result.superseded) {
     lines.push(`  ${ui.dim(supersededText(claim))}`);
   }
-  if (result.command === "pause") {
+  const wait = result.task.waits;
+  if (wait !== undefined && !result.unchanged) {
+    // Set by `wait` or by `pause --until`: what that means for the reader.
+    lines.push(
+      `  ${ui.dim(`out of ready until the wait ends: tasks unwait ${result.task.id} -m <evidence>, or a claim with -m; whoever could write to it still can`)}`,
+    );
+  }
+  if (result.command === "pause" && wait === undefined) {
     const assignee = result.task.assignee;
     if (assignee === null) {
       lines.push(`  ${ui.dim("released: first in ready for whoever is free")}`);

@@ -19,7 +19,7 @@ them to any invocation:
 | Option              | Effect                                                                                                                                      |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | `-C`, `--dir <dir>` | Start the search for `.tasks/` in `<dir>` instead of the current directory. For `init`, the directory to scaffold in.                        |
-| `--as <actor>`      | Act as this actor. The identity that would have acted is recorded as the operator: `alice via agent`. On a command that opens the tree, it must be listed when `config.yml` lists [actors](/docs/reference/configuration#actors). See [the actor](/docs/reference/configuration#the-actor). |
+| `--as <actor>`      | Act as this actor. On a read that is looking through their eyes, with nothing written and nothing logged: `tasks ready --as agent` is the agent's queue. On a write, the identity that would have acted is recorded as the operator: `alice via agent`. On a command that opens the tree, it must be listed when `config.yml` lists [actors](/docs/reference/configuration#actors). See [the actor](/docs/reference/configuration#the-actor). |
 | `--session <token>` | The session token, else `TASKS_SESSION`. Recorded on claims and in every log heading. See [sessions](/docs/reference/configuration#the-session). |
 | `-v`, `--version`   | Print the CLI version and exit `0`.                                                                                                          |
 | `-h`, `--help`      | Print help for the program or a command and exit `0`.                                                                                        |
@@ -30,6 +30,52 @@ would print for a person is dropped under `--json`. `validate` and `session-chec
 exceptions on failure: their result is the document on stdout, exit `4`, no envelope. Without
 `--json` the output is for people and may change at any time. See the [JSON contract](/docs/reference/json-contract)
 for every shape.
+
+**`--fields <list>`** goes with `--json` on every command that answers with a task object or
+a collection of them: `ready`, `list`, `tree`, `mine`, `show`, `resume`, `new`, `edit`,
+`note`, `restore`, the transitions, and `dep`/`after add` and `rm`. Each task object then carries only
+the named keys, in that order, the task objects under `resume`'s `child_tasks` too; a collection keeps `scope`, `projects`, `count`, `malformed` and
+`unavailable` around the trimmed rows:
+
+```sh
+tasks mine --json --fields id,situation,yours,title,last_entry
+tasks claim --next --json --fields id,title,path
+```
+
+The names are the task object's keys and the extras a command adds (`body`, `state`,
+`cascaded`, …). A name no document has is exit `2`, before anything is written; a key this
+document happens not to carry is left out; `--fields` without `--json` is exit `2`. The
+document without `--fields` is the contract; `--fields` only trims it.
+
+### Colour
+
+Output for people is coloured for a terminal, each stream on its own: with stdout on a
+terminal and stderr redirected to a file, the file gets no colour codes, and a piped stdout
+gets none while a warning on the terminal keeps its colour. `NO_COLOR` and `TERM=dumb` turn
+colour off; `FORCE_COLOR` turns it on for a pipe or a file too, and so does `CI`, whose logs
+render it. `--json` output is never coloured. Nothing is said by colour alone: whatever is
+coloured is also a word or a symbol.
+
+In every overview the words of the situation carry the colour, by what the row asks of its
+reader:
+
+| Colour     | Situation                                                   |
+| ---------- | ----------------------------------------------------------- |
+| bold       | `waiting for <you>`, `assigned <you>`: it is on you         |
+| cyan       | `ready`, `closable`: the next thing someone can do          |
+| yellow     | `working`                                                   |
+| bright red | `blocked`                                                   |
+| green      | `done`                                                      |
+| dim        | `backlog`, `parked`, `cancelled`: off the plan, or given up |
+| none       | what waits on someone else, `held` and `open n/m`           |
+
+"You" is the calling actor, so under `--as agent` the bold rows are the agent's; bold words
+keep the colour of the text, since weight reads the same in every palette. `blocked` is
+bright red rather than red, which a dark background leaves too dim to read. A label that
+reports trouble with a claim (`orphaned 3d`, `liveness unknown`) carries the `!` of a
+warning, which is part of the text with or without colour, and `urgent` and `high` are bold
+in PRIORITY. `show` and `resume` print the situation the same way, `dep list` answers `yes`
+in green or `no` in bright red, and `actors` flags a name the roster lacks with `!`.
 
 ### Exit codes
 
@@ -47,17 +93,69 @@ A `<task>` argument is the task's full path, or any **unambiguous suffix** of it
 (`token-schema` for `auth-rework/token-schema`), searched in the local tree. Prefix an
 alias listed under `projects:` to address a task there: `backend:token-schema`. Several
 candidates are a usage error naming them; a path that exists only under `.archive/` is
-not found, and says how to restore it. Arguments that name a **new** path — the path of
+not found, and says how to restore it. Addressing is exact — an id in full, or its last
+names whole — so a name typed in part matches nothing: the answer, still exit `3`, names
+the tasks whose id contains what you typed, five at most, each as you would type it, with
+the alias in a listed project (`details.candidates` in the JSON), and [`tasks completion`](#tasks-completion) completes ids as you type them.
+A refusal names the argument as it was typed, in every command: `peer:cod` stays `peer:cod`
+in `details.argument`, an archive path keeps its alias in `details.id`, and a project
+listed under two aliases is named by the one you typed. Arguments that name a **new** path — the path of
 `new`, the destination of `move`, the archive path of `restore` and `purge` — are taken
-literally, never as suffixes.
+literally, never as suffixes. A command that writes resolves its argument once, when it
+starts, and keeps to that task while it waits for the tree's lock: a task that comes to
+match the argument meanwhile is another task, and one no longer at the id the argument
+resolved to is not found (exit `3`).
+
+A command acts on **one task**. An argument beyond what a command takes is not acted on:
+`tasks done a b -m "…"` closes `a` and then says so on stderr —
+`! ignored b: done takes one task; run it once for each task.` — with the exit code the
+command had anyway. Under `--json` the document carries the list instead, as `ignored`
+(`"ignored": ["b"]`), on a success and beside `error` on a refusal. A later major version
+refuses such an invocation as a usage error; until then, read the warning.
 
 ### What a write does
 
 Every command that changes a tree takes that tree's lock, `.tasks/.locks/tree.lock`,
-re-reads the tree inside it, and decides from what it finds there; a refused command
-writes nothing. Manifests are rewritten atomically in canonical form, and every
-transition appends an entry to the task's `log.md`. When `.tasks/index.md` exists, it is
-regenerated after the write.
+re-reads the tree inside it, `config.yml` included, and decides from what it finds there; a
+refused command writes nothing. A write into a listed project takes that project's lock and is
+decided by this tree's `config.yml` as it is then, since that file is what lists the project: an
+actor the roster dropped while the command waited is refused, an alias removed meanwhile is
+unknown (exit `2`), and one pointed at another checkout, or a checkout no alias lists any more,
+is refused with `project-changed` (exit `4`); nothing is written. Manifests are rewritten
+atomically in canonical form, and every transition appends an entry to the task's `log.md`.
+When `.tasks/index.md` exists, it is regenerated after the write.
+
+## `tasks` with no command
+
+Inside a tree, the bare command says where you stand, on stdout:
+
+```txt
+.tasks · billing · you are alice
+on you 6 · in work 1 · ready to take 9 · backlog 20
+
+tasks mine   what is on you          tasks tree    the whole tree
+tasks ready  what is free to take    tasks --help  every command
+```
+
+Each number is the count its command gives you: `tasks mine`, `tasks list --working`,
+`tasks ready`, `tasks list --backlog`. They overlap — your inbox is ready too — and need
+not add up to the open tasks. A task whose `task.md` cannot be read counts nowhere, so under
+the counts each such manifest is named, as `tasks mine` names it, and a zero is never taken
+for an empty tree. A configured [`scope`](/docs/reference/configuration#scope)
+is named on the first line and applies as it does to those commands: to all but `mine`.
+`-C`, `--as` and `--session` work as on any command, so `tasks --as agent` is the agent's
+screen. It reads as every read does: with a session known it heartbeats, and without one
+it writes nothing.
+
+Where there is no tree to read — none found, a v1 tree or one of a newer version, an
+invalid `config.yml`, an actor that cannot be resolved — it prints the help instead, on
+stderr, with a line saying why, and exits `0`. The bare command is never an error; a
+command that reads such a tree is refused as always. The screen is for people and has no
+JSON form: `tasks --json` is a usage error, and `mine` and `ready` are what an agent reads.
+
+`tasks --help` lists the commands by purpose, one short line each — look, plan, work,
+keep, set up, harness — and `tasks <command> --help` has a command's full description and
+every option.
 
 ## Setup
 
@@ -108,12 +206,26 @@ An existing install is left alone unless `--force`, so local edits survive. Use 
 after upgrading the CLI. Commit `.claude/skills/tasks/` so every agent working in the
 repository gets it.
 
+An install leaves a file `VERSION` beside the skill: the version of the CLI that wrote it.
+It is how a later `tasks mine` tells a skill that is behind the CLI from one that is ahead
+of it, and says so in its [`notices`](#tasks-mine). A refresh never goes backwards:
+`--force` **fails** with exit `4` (`details.kind` `newer-skill`) when a newer `tasks`
+installed the skill, since replacing it would take from everyone else what their CLI
+expects. Upgrade `tasks` instead; to replace the skill all the same, delete `VERSION`
+first. A `VERSION` that is not a whole semantic version once trimmed (`2.0.0oops`, `2.0.0-..`,
+`2.0.0+++`, `02.0.0`) counts as none.
+
+The guard holds for installers from the version that introduced `VERSION`: `tasks` 1.0.0
+knows no stamp, overwrites the skill with its own and leaves `VERSION` as it was, so the
+stamp then names a newer skill than the one on disk. Upgrade `tasks` on every machine
+before anyone refreshes the skill or the hooks of a shared repository.
+
 ### `tasks hooks install`
 
 Write the [harness hooks](/docs/guides/harness) into `.claude/settings.json` at the root
 of the discovered tree, the directory that holds `.tasks/`: Claude Code then runs
-`tasks mine` on `SessionStart`, `tasks heartbeat` on `PostToolUse`, `tasks session-check`
-on `Stop` and `tasks session-end` on `SessionEnd`.
+[`tasks hooks run <Event>`](#tasks-hooks-run) on `SessionStart`, `PostToolUse`, `Stop` and
+`SessionEnd`.
 
 ```sh
 tasks hooks install [--actor <name>] [--force] [--json]
@@ -121,24 +233,141 @@ tasks hooks install [--actor <name>] [--force] [--json]
 
 | Option           | Effect                                                                                   |
 | ---------------- | ---------------------------------------------------------------------------------------- |
-| `--actor <name>` | The actor the hooks act as, set as `TASKS_ACTOR` in all four commands. Default: `agent`. Must be listed when the tree lists [actors](/docs/reference/configuration#actors). |
-| `--force`        | Replace the tasks hooks already in the file with the documented ones.                    |
+| `--actor <name>` | The actor the hooks act as, set as `TASKS_ACTOR` in all four commands. A fresh install defaults to `agent`; hooks already in the file keep their actor when it is a complete literal, quoted or not, else `--actor` is required before adding or replacing hooks. Must be listed when the tree lists [actors](/docs/reference/configuration#actors). |
+| `--force`        | Replace the tasks hooks already in the file with the documented ones. Needed once, for hooks an older version wrote. Upgrade `tasks` on every machine first: an older `tasks` answers the new hooks with a usage error, which they swallow, so on that machine they do nothing. |
 
 The file and `.claude/` are created when absent, and what is written is the guide's
 [hooks block](/docs/guides/harness#the-hooks-block) exactly. Everything else an existing
 file holds — other settings, other events, other hooks of the same events — stays where it
-is. An event that already has a tasks hook, one whose command runs that event's
-subcommand (also through a path such as `./node_modules/.bin/tasks`), keeps it as it is
-unless `--force`, so local edits survive; with nothing to add or replace, the file is not
-touched and the command says so. Use `--force` after upgrading the CLI. The hooks need
-`tasks` and [`jq`](https://jqlang.org) on `PATH`. Commit `.claude/settings.json` so every
-session in the repository runs them.
+is. An event that already has a tasks hook — one whose command invokes
+`tasks hooks run <Event>`, or the subcommand a hook of an older version called
+(`tasks mine`, `tasks heartbeat`, `tasks session-check`, `tasks session-end`), with `tasks`
+in command position after any `NAME=value` assignments, also through a path such as
+`./node_modules/.bin/tasks` or a package runner (`npx @speekl/tasks`, `pnpm exec tasks`) —
+keeps it as it is unless `--force`, so local edits survive. A hook that only mentions those
+words, such as one that prints them, is another tool's, and so is one whose command holds a
+here-document (`<<`, `<<-`), whose text the CLI cannot tell from commands: it is kept,
+`--force` included, and the tasks hook is added beside it; with nothing to add or replace, the file is not touched and the command
+says so. The hooks need `tasks` on `PATH` and nothing else. Commit `.claude/settings.json`
+so every session in the repository runs them.
+
+What is written never changes with a release: the hooks' logic is in `tasks hooks run`.
+`--force` is needed once, to replace hooks an older version wrote, which carried their
+logic in the line; [`tasks mine`](#tasks-mine) names those in its `notices`, and the
+replacement keeps their actor.
+
+Under a [standing delegation](/docs/reference/configuration#delegating-to-your-agent) to the
+actor that the installed `SessionStart` hook gives a session — `git config tasks.actor` names a
+person and their `tasks.<person>.delegate` lists that actor — the command ends by naming the
+Claude Code allow rules the person still has to add. The actor is that of the hooks that run,
+whatever the run asked for: a run that keeps another actor's hooks advises for that actor, and
+hooks that name no literal actor get no advice. Of `Bash(tasks --as <person> *)` and
+`Bash(TASKS_ACTOR=<actor> tasks --as <person> *)`, which let the agent's commands as that person
+through, it names those that the person's own settings (`~/.claude/settings.json`, or
+`settings.json` under `CLAUDE_CONFIG_DIR`) lack. It reads that file alone, as written: a rule
+kept elsewhere, such as a repository's `.claude/settings.local.json`, is not counted, and
+whether Claude Code accepts the file is its own to say (`/permissions` there lists the rules in
+effect and the file each comes from). A wider rule for `tasks` counts; `Bash(*)` does not, since
+auto mode sets it aside. It never writes them: the agent runs this command too, and must not
+widen its own permissions.
 
 **Fails** with exit `2`, changing nothing, when the file is not a JSON object or its
 `hooks` is not an object of event lists, when the tree's `config.yml` cannot be read, or
 when it lists [actors](/docs/reference/configuration#actors) without the hooks' name
-(pass `--actor` with a listed one, or add `agent` to the roster), and with exit `3` when
-no tree is found.
+(pass `--actor` with a listed one, or add `agent` to the roster), when hooks would be
+added or replaced beside tasks hooks whose actor cannot be read as a complete literal and
+`--actor` is not given, and with exit `3` when no tree is found.
+
+### `tasks hooks run`
+
+```sh
+tasks hooks run <SessionStart|PostToolUse|Stop|SessionEnd> [--no-check] [--check-every <age>] [--json]
+```
+
+What an installed hook runs for its event. It reads the JSON Claude Code hands a hook on
+standard input, takes the session from its `session_id`, and does the event's work; the
+[harness guide](/docs/guides/harness#what-each-hook-does) says what that is for each.
+
+| Event          | Does                                                                                         |
+| -------------- | -------------------------------------------------------------------------------------------- |
+| `SessionStart` | Exports the session and the actor through `CLAUDE_ENV_FILE`, then prints the entry step: a line that says what follows, the document of `tasks mine --json` trimmed to the keys the entry decision reads, and the short report of [`tasks events check --every 12h --brief`](#tasks-events-check), the age `--check-every` gives in place of `12h`. All of it within the ten thousand characters Claude Code passes on. |
+| `PostToolUse`  | Leaves the session's heartbeat in this tree and every listed one. Prints nothing.             |
+| `Stop`         | Exits `4`, with the instruction and the violations on standard error, when a task this session claims has no `state.md`; prints a `systemMessage` for a stale one; otherwise nothing. |
+| `SessionEnd`   | Marks the session ended, orphaning its claims at once. Prints nothing.                        |
+
+| Option                | Effect                                                                                  |
+| --------------------- | --------------------------------------------------------------------------------------- |
+| `--no-check`          | `SessionStart`: leave the report of `tasks events check` out, so that no command of the project runs. The line above the output says that the hook's configuration left the checks of events out and that `tasks events check` runs them. |
+| `--check-every <age>` | `SessionStart`: keep to a check's last run while it is younger than this (default `12h`); the line above the output names it in the largest unit that holds it whole (`60m` as `1h`). |
+| `--json`              | Answer in Claude Code's JSON output form and exit `0`: `hookSpecificOutput.additionalContext` for a session start, `decision: "block"` with its `reason` for a refused turn's end, `systemMessage` for a warning, `{}` when there is nothing to say. |
+
+A hook never fails a session. Where there is no tree, where the tree is one this version
+cannot read, where the input names no session, the command prints nothing and exits `0`;
+the only other exit code is the `4` of `Stop`, which the installed line turns into the `2`
+that keeps a turn from ending. An event that is none of the four is exit `2`, and so is a
+`--check-every` that is no age, before anything is read or run; the installed lines end in
+`exit 0`, so a harness is not troubled by either.
+
+### `tasks completion`
+
+```sh
+tasks completion <zsh|bash|fish> [--json]
+```
+
+Print a completion script for your shell. Load it once per shell, from the file your shell
+reads at start:
+
+```sh
+source <(tasks completion zsh)       # ~/.zshrc, after compinit
+eval "$(tasks completion bash)"      # ~/.bashrc
+tasks completion fish | source       # ~/.config/fish/config.fish
+```
+
+With it, Tab completes:
+
+- commands and their options, and an option's value written into it as well as after it
+  (`--ids=sh<Tab>` gives `--ids=short`); after a literal `--` every word is an argument, so
+  no option is offered there and an argument completes as it does anywhere
+  (`tasks show -- al<Tab>` gives the task);
+- task ids **as the command line takes them**: the id in full for what you type from its
+  start, and for anything else the shortest last names that resolve to one task —
+  `refund<Tab>` gives `refund-round` when one task ends so, and nothing when two do, since
+  a name offered is always one the command accepts. Open tasks for most commands, resolved
+  ones for `reopen` and `archive`, archive entries (in full) for `restore`, `purge` and
+  `--archived`;
+- `alias:` for each listed project, then that project's tasks;
+- group and task paths ending in `/` for the path of `new` and the destination of `move`,
+  and the local tree's group and task paths for `--scope`, which keeps to that tree;
+- actors — the roster, then the names in use — for `assign`, `handoff`, `--as`, `--assign`,
+  `--actor` and `--by`; the four levels for `priority` and `--priority`;
+- the events the tree declares for `wait`, `--until`, `--event` and `events check`, and the
+  keys of the project's own for `set`, `unset` and `--where`: after a task of a listed
+  project (`wait backend:x <Tab>`), that project's, and its roster for the actor of
+  `assign` and `handoff`, for `--by`, and for `--assign` of a new task there
+  (`new backend:x/y "Title" --assign <Tab>`), the actors the command accepts; `--as` and
+  `--actor` keep to the local roster.
+
+The scripts know nothing of the CLI: they hand the words typed so far to
+`tasks completion candidates -- <words…>` and show what it prints, one candidate per line
+with a tab and a few words on it. A word goes over as the shell saw it, its quotes and
+escapes removed and nothing expanded (bash's `$'…'` with its backslash escapes, `$"…"` as
+`"…"`, a backslash before a newline joining the lines), so
+`tasks -C "../target tree" show umb<Tab>` reads that directory, and no script runs what was
+typed; bash keeps the quotes in its words, so its
+script hands over the line itself, which the call splits the same way. That call reads the tree and writes nothing — no lock,
+no `.locks/` — except the heartbeat of a session the environment names, as every command
+leaves it; it runs no `git`, and on a tree of sixty tasks it adds some 15 ms to the start
+of the runtime. A `-C` among the words names the tree it reads, in any spelling the CLI
+takes (`-C dir`, `-Cdir`, `--dir dir`, `--dir=dir`), and the heartbeat goes to that tree alone.
+One thing in that directory is read as the shell reads it before the command runs: a
+leading `~`, alone or before a `/`, in a directory given as a word of its own is your home
+directory, so `tasks -C ~/project show <Tab>` completes that project's tasks. Another
+user's `~name`, a variable and a `~` written into the option (`--dir=~/x`) stay as typed,
+as the shell leaves them or as nothing here expands them; bash's line says where a `~` was
+quoted and it is then left alone, while zsh and fish hand the word over without its quotes,
+where a quoted `'~/x'` reads as the home directory too. A Tab never fails for the tree's sake: where there is no tree it can read
+(none, a v1 tree, an invalid `config.yml`), it leaves no heartbeat and still completes
+commands and options.
 
 ## Reading
 
@@ -150,11 +379,51 @@ None of these write anything except the session heartbeat when a session is know
 tasks show <task> [--archived] [--json]
 ```
 
-The task: its fields, its derived conditions (situation, blocked by, held by, liveness, …;
+The task: its fields, the project's own frontmatter keys when it has any, as a
+`custom fields` block after the fields (`custom_fields` in the JSON), its derived conditions (situation, blocked by, held by, liveness, …;
 the JSON carries every one, `ready` and `last_entry` included), the workspace files present, the live tasks that
 reference it through `depends_on` or `finishes_after` — here and in listed projects —
-and its body. **Fails** with exit `3` for an unknown or archived task, and with exit `4`
+and its body. The other tasks the card names — the holder, the blocking tasks,
+`depends on`, `finishes after`, `referenced by` — print by the shortest name the command
+line takes for them, as [a listing names them](#naming-tasks-in-a-listing):
+`blocked by token-schema`, `ledger-reconciliation/monthly-export` beside
+`payments-reconciliation/monthly-export`,
+`api:retry-log` for a task of a listed project; the stored path only for a tree that is not
+listed. The card's own task keeps its id in full, in its heading and its `path`, and the JSON
+carries every id whole, with `depends_on`, `finishes_after` and `blocked_by[].ref` as
+stored. **Fails** with exit `3` for an unknown or archived task, and with exit `4`
 when its `task.md` is malformed.
+
+For a person every timestamp comes with its age beside it —
+`created  2026-11-20T10:00:00Z (6d ago)`, and the same for `updated`, the time a claim was
+taken and the last heartbeat of an orphaned one — and two lines after the timestamps say
+where the task stands:
+
+```txt
+  last entry  agent · 3h ago · handoff alice: IN_PROGRESS → PAUSED
+  state.md    written 3h ago · `tasks resume ops/payments/refund-round` prints it
+```
+
+`last entry` is the task's last activity: who made the entry (`agent via alice` when it was
+made on someone's behalf), how long ago, and its first line, which names what happened; in
+a terminal a long line is cut to the window, the text and never the name or the age. The
+whole entry is in `tasks log <task>`. The `state.md` line is there only when the task has a
+resume point: how fresh the file is, and the command that prints it. `show` is what the
+task is; [`resume`](#tasks-resume) is what it takes to continue it.
+
+On a task that [waits](#tasks-wait-and-tasks-unwait), `show` and `resume` print the wait and
+what the tree says of its event, so the local rule comes with the task:
+
+```txt
+  situation   pending landing (alice) · started
+  waits       for landing, by alice, since 2026-11-25T23:48:15Z (3d ago)
+  event       alice commits and opens the pull request; over when it is merged into main
+  rule        docs/tasks-rules.md
+```
+
+In the JSON that is `waits` on the task object and `event` beside it: the event's
+`description`, its `rule` with `present`, whether it is `checked`, and `listed: false` when
+the list no longer has it.
 
 `--archived` reads a task under `.archive/` without restoring it: `<task>` is then its former
 path in full (`alias:path` for a listed project), as `restore` takes it, and the output is the
@@ -169,18 +438,22 @@ tasks resume <task> [--json]
 ```
 
 Everything the next session reads to continue a task, in reading order: the task's
-fields and conditions; one line per ancestor, outermost first, with its title, status
+fields and conditions; its definition, the body; one line per ancestor, outermost first, with its title, status
 and workspace files; the children with their situations; the workspace file list; when
 `config.yml` lists [`docs`](/docs/reference/configuration#docs), where the project's
 documentation lives, each location with whether it exists here; `state.md` in full; and the
 last log entry. A malformed ancestor or child is left out of these lists (the task's
-`children` count still includes it). It is the second command of the
-[agent protocol](/docs/guides/agent-protocol), after `mine`.
+`children` count still includes it). Both forms carry the body, `state.md` and the project's
+own frontmatter keys (`custom_fields`), so an agent reads `task.md` and `state.md` through
+this command and opens `design.md`, `plan.md` and the ancestors' files afterwards: it is
+the second command of the [agent protocol](/docs/guides/agent-protocol), after `mine`. The
+tasks its fields and its children's situations mention are named as in `show`; the
+ancestors and children themselves by their ids in full.
 
 ### `tasks ready`
 
 ```sh
-tasks ready [--scope <path>] [--all] [--local] [--json]
+tasks ready [--scope <path>] [--all] [--local] [--priority <level>] [--ids full|short] [--json]
 ```
 
 | Option           | Effect                                                                   |
@@ -188,30 +461,66 @@ tasks ready [--scope <path>] [--all] [--local] [--json]
 | `--scope <path>` | Restrict the local tree to this group or task path, and keep to the local tree. Default: `scope` in `config.yml`. |
 | `--all`          | Ignore the configured scope.                                             |
 | `--local`        | The local tree only, not the projects it lists; implied by a scope.      |
+| `--priority <level>` | Only the tasks whose effective priority is at least this level: `urgent`, `high`, `normal` or `low`. |
+| `--ids <form>`   | How the first column names a task: `full`, its id whole (the default), or `short`; see [naming tasks in a listing](#naming-tasks-in-a-listing). |
 
 The tasks free for you — the calling actor — to take, best first: effective priority,
 then `PAUSED` before `TODO`, then oldest. A task is ready when it is `TODO` or `PAUSED`,
-its start gate is satisfied, it is assigned to nobody or to you, it has no open child,
-and no ancestor is claimed or assigned. With `projects:` configured and no scope in force,
+its start gate is satisfied, it is assigned to nobody or to you, it waits for no outside
+event, it has no open child, and no ancestor is claimed, assigned or waiting. With `projects:` configured and no scope in force,
 listed trees are included, their ids carry the alias and the footer says how many rows came
 from them (`41 tasks · 38 from projects api`). A scope, given or configured, is a path of the
 local tree and keeps the set to it; `--all` lifts a configured scope and spans again.
+`--priority <level>` keeps the set to the tasks whose effective priority is at least that
+level, an inherited level counting: `ready --priority high` is the urgent and high work you
+could take.
+
+The set is the calling actor's, so **`tasks ready --as agent`** is the agent's: its queue,
+in the order `claim --next` will take it. That is what a person planning looks at — see
+[looking and planning](/docs/guides/planning). A read under `--as` writes and logs nothing.
 
 An empty set is success: exit `0` with `"count": 0`. **Fails** with exit `3` when
-`--scope` names no task or group, and exit `2` when `--scope` and `--all` are combined.
+`--scope` names no task or group, and exit `2` when `--scope` and `--all` are combined,
+`--priority` names a level outside the four or `--ids` a form other than the two.
 
 ### `tasks mine`
 
 ```sh
-tasks mine [--local] [--json]
+tasks mine [--local] [--ids full|short] [--json]
 ```
 
-Open tasks whose claimant or assignee is you: first the claims of this session, then
-your other claims (orphaned ones are yours to take over), then the tasks merely assigned
-to you — your inbox. Each row carries its situation, liveness and last log entry, its
-last activity; what was left for you is in the task's files (`## Notes` of `task.md`,
-`design.md`, `state.md`). Not restricted by `scope`. Use `--as <actor>` to see
-someone else's.
+What is on you. Open tasks whose claimant or assignee is you: first the claims of this
+session, then your other claims (orphaned ones are yours to take over), then the tasks
+merely assigned to you — your inbox. Last, in a tree that declares
+[`events`](/docs/reference/configuration#events), the tasks whose
+[wait](#tasks-wait-and-tasks-unwait) names you: a step expected of you is on you, whoever
+may write to the task, while a wait that names nobody is in nobody's `mine`. In the JSON
+each row's `yours` names its group: `this-session`, `orphaned`, `elsewhere` (your claim in
+another live session, or of unknown liveness), `inbox` or `expected`; every reporting command
+carries the field, so `ready --json` marks your inbox
+and `list --working --json` your own orphans. For a person it is a plain table like
+`list`, one line per task with its situation and liveness. The task's last log entry — its
+last activity — is in the JSON, as `last_entry` on every row, where an agent's entry step
+reads it; a person reads it with [`tasks show`](#tasks-show) or
+[`tasks log <task>`](#tasks-log). What was left for you is in the task's files (`## Notes`
+of `task.md`, `design.md`, `state.md`). Not restricted by `scope`. Use `--as <actor>` to see
+someone else's: `tasks mine --as agent` is what is on the agent: its claims, its inbox and
+the tasks where a step is expected of it.
+`--ids short` [names the tasks](#naming-tasks-in-a-listing) as it does for `list`.
+
+`mine` is where work starts, so it is also where the CLI says that the project's setup of
+it is out of step: hooks in `.claude/settings.json` that an older version wrote, a skill in
+`.claude/skills/tasks` that an older version installed, or one a newer version installed,
+which means this `tasks` is the one behind. Each is one line after the table, with the
+command that settles it, and a `notices` entry in the
+[JSON](/docs/reference/json-contract#collection-object), which the session-start hook
+prints, so an agent sees it and passes it on. It stops nothing, comes from the repository
+alone (no network is asked which version is the latest), and is gone once the command has
+run:
+
+```txt
+! The tasks hooks in .claude/settings.json (SessionStart, Stop) were written by an older tasks. A person runs `tasks hooks install --force` once to replace them, keeping their actor; the hooks this version writes need no refreshing after an upgrade.
+```
 
 ### `tasks actors`
 
@@ -223,19 +532,177 @@ Who is around: the actors `config.yml` lists under
 [`actors`](/docs/reference/configuration#actors), in their order, each with its type
 (`person` or `agent`), its description and how many open tasks it has claimed and is
 assigned; then, by name, every
-other actor an open task names — a name to add to the roster, or to correct — and you,
+other actor an open task names, as claimant, assignee or the actor its wait expects — a
+name to add to the roster, or to correct — and you,
 marked `(you)`. The counts span the listed projects unless `--local`; `listed` is judged by
 this tree's roster alone, so an actor a listed project names in its own `config.yml` shows
-here as not listed. Without a roster the footer says so: any name may be assigned.
+here as not listed. Without a roster the footer says so: any name may be assigned. In a tree
+that names [owners](/docs/reference/configuration#owners), an owner's type reads
+`person · owner` and the footer names them. A task whose `task.md` cannot be read counts
+for nobody: each such manifest is named after the roster, as `tasks mine` names it, and
+`--json` lists them under `malformed`.
+
+### `tasks events`
+
+```sh
+tasks events [--json]
+```
+
+What the tree waits for outside it: the events `config.yml` declares under
+[`events`](/docs/reference/configuration#events), in their order, each with its line, where
+its rule is written (and whether that file exists here), whether the project can check it,
+and the open tasks that [wait](#tasks-wait-and-tasks-unwait) for it, oldest wait first, with
+the actor each wait names. It is the counterpart of `tasks actors`.
+
+```txt
+landing  checked by the project · rule: docs/tasks-rules.md
+  alice commits and opens the pull request; over when it is merged into main
+  payments/refund-rounding  alice  3d       Round refunds to the cent
+  payments/tax-report       alice  4d       Tax report
+
+partner-answer
+  the partner owes a reply
+  imports/partner-feed      —      9d       Import the partner feed
+
+2 events · 3 tasks waiting
+```
+
+A task that waits while another situation comes first (`parked`, `backlog`, `held`) is listed
+with that word. An event a task still waits for although the list no longer has it is shown
+after the others, flagged as not listed. The command reads this tree alone, since each tree
+declares its own events, and it runs nothing: whether an event has happened is the question
+of its one subcommand, [`tasks events check`](#tasks-events-check). In a tree that declares
+no events it says so and exits `0`. A `task.md` that could not be read may hold a wait, so
+when any could not, this command and `tasks events check`, in every form, end with one line
+that says how many, and `--json` lists them under `malformed`:
+`! 2 task manifests could not be read, so whether they wait is unknown: tasks validate names them`.
+
+### `tasks events check`
+
+```sh
+tasks events check [<event>…] [--every <age>] [--timeout <seconds>] [--brief] [--json]
+```
+
+Whether what the tree waits for has happened. It lists every open wait by event, as
+`tasks events` does, and for an event that has a
+[`check`](/docs/reference/configuration#events) it asks the project first: it runs the
+event's command once and says, for each task that waits for the event, whether it has
+happened, with the evidence the command gave.
+
+```txt
+landing  checked just now · rule: docs/tasks-rules.md
+  alice commits and opens the pull request; over when it is merged into main
+  happened  payments/refund-rounding  alice  3d    Round refunds to the cent
+    merged as abc123 (#12)
+  waiting   payments/tax-report       alice  4d    Tax report
+
+partner-answer  no check: the waits as recorded
+  the partner owes a reply
+  waiting   imports/partner-feed      —      9d    Import the partner feed
+
+1 happened · 2 still waiting
+```
+
+Each row begins with the verdict, `happened` or `waiting`, and the evidence stands on a line
+of its own beneath the task, where it is never cut.
+
+It reports and changes nothing: no transition, no log entry, no field. A task whose event
+has happened still waits until someone ends the wait with the evidence — `tasks done` when
+that finishes the task, `tasks claim -m` when work remains, `tasks unwait` otherwise — so
+the report repeats until someone acts.
+
+**The check command.** A check is a command of the repository, written by the project: the
+CLI knows nothing of commits, pull requests or deploys. `tasks events check` runs it through the
+shell, from the project root, once for the event, with the tasks that wait for it on
+standard input as a JSON array of [task objects](/docs/reference/json-contract#the-task-object),
+so it reads each task's `waits` and the project's own keys under `custom_fields`. It prints
+one line for each task whose event has happened: the task id, a tab, the evidence in one
+line (colour codes and control characters are left out of it, and what runs past 400
+characters is cut to 399 and an ellipsis). A task it does not print is still waiting. A project that works through pull requests
+and records each one with `tasks set <task> pr=12` might check `landing` like this:
+
+```sh
+#!/bin/sh
+# .tasks/rules/landing.sh: the waiting tasks whose pull request is merged.
+rows=$(jq -r '.[] | select(.custom_fields.pr != null) | "\(.id)\t\(.custom_fields.pr)"') ||
+  exit 1
+[ -n "$rows" ] || exit 0
+while IFS="$(printf '\t')" read -r id pr; do
+  sha=$(gh pr view "$pr" --json mergeCommit --jq '.mergeCommit.oid // ""') || exit 1
+  if [ -n "$sha" ]; then
+    printf '%s\tmerged as %s (#%s)\n' "$id" "$sha" "$pr"
+  fi
+done <<EOF
+$rows
+EOF
+```
+
+The rows are read before the loop, so a `jq` that fails or is missing fails the check
+instead of reporting every task as still waiting, as the end of a pipeline would.
+
+Exit `0` means the check ran. Any other exit, a run past the time limit, or a line that is
+not such a result for a task it was given means the check **failed**: the report says so,
+with what the command wrote to standard error, and concludes nothing about its tasks.
+
+```txt
+landing  ! check failed just now: exit code 1
+  alice commits and opens the pull request; over when it is merged into main
+    could not resolve host: api.github.com
+  waiting   payments/refund-rounding  alice  3d    Round refunds to the cent
+```
+
+A failed check is part of the report and the exit code stays `0`. Only a wrong command line
+is exit `2`: an event the tree neither lists nor waits for, a malformed option.
+
+| Option                | Effect                                                                                    |
+| --------------------- | ----------------------------------------------------------------------------------------- |
+| `<event>…`            | Only these events: their waits, and their checks alone.                                   |
+| `--every <age>`       | Keep to a check's last run in this working copy while it is younger than `<age>` (`12h`, `30m`, `2d`) and covered every task that waits for the event now: report what it said instead of running it again. A wait set since that run, or ended and set again, runs the check; so does a wait set in the same second as the run, since times carry seconds, and any write of a waiting task's manifest or log since the run: a result is kept for the task's files as the run read them, so a clock that was set back cannot pass one wait's result on to the next. A failed run is kept too, so a check that hangs or cannot reach its source costs its time once in the interval. Without the option every check runs. |
+| `--timeout <seconds>` | How long each command may run before it is stopped, with whatever it started, and reported as failed: `20` by default, at most `3600`. |
+| `--brief`             | The short text form a session start prints: one line for each wait whose event has happened, one for each failed check, the number of waits still open, the line about manifests that could not be read, and nothing at all where no task waits and every manifest reads. `--json` carries the whole report either way. |
+
+```txt
+payments/refund-rounding: landing happened: merged as abc123 (#12)
+2 waits still open
+```
+
+A check that failed adds a line of its own, with the last line of its standard error:
+`check of landing failed: exit code 1: could not resolve host: api.github.com`.
+
+What `--every` keeps is `.tasks/.locks/checks.json`, beside the session files: private to
+the working copy, never committed, safe to delete. It spares a run and decides nothing: a
+task waits until someone ends its wait, whatever a kept result says. Each check's run is
+kept as soon as it is over, so a report that is cut short while a later check hangs — a
+harness stops a hook that runs too long — has kept the earlier ones, and the next report
+does not pay for them again. A working copy that cannot be written gets the report all the
+same: nothing is kept, and the heartbeat of a session (`--session`, `TASKS_SESSION`) is
+skipped, where every other command fails on it.
+
+The checks run one after another. A command that has ended is taken at its word at once,
+whatever it left running in the background; one that runs past its time is stopped with
+everything it started in its process group.
+
+**Only `tasks events check` runs a check, and the session-start hook for the same report**
+([`tasks hooks run SessionStart`](#tasks-hooks-run), unless it is given `--no-check`). No
+other command executes anything from the tree:
+`mine`, `events`, `list`, `show`, `resume` and `validate` read it and run nothing. A check is
+code of the repository, trusted as its hooks are: read it before the first run in a
+repository you do not know. The command reads this tree alone, and in a tree that declares
+no events it reports nothing and exits `0`. The overviews span the projects a tree lists
+and `events check` does not, since it would run another repository's commands: a listed project
+checks its own events, `tasks -C ../backend events check`, and the report names that command for
+each project the tree lists.
 
 ### `tasks list`
 
 ```sh
-tasks list [--scope <path>] [--all] [--local] [--depth <n> | --top] [--<situation>…] [--active] [--json]
+tasks list [--scope <path>] [--all] [--local] [--depth <n> | --top] [--<situation>…] [--active] [--priority <level>]
+           [--updated-before <when>] [--created-since <when>] [--where <key>[=<value>]…]
+           [--event <name>] [--sort created|updated] [--reverse] [--ids full|short] [--json]
 ```
 
-Every open task, in tree order, with its situation, its effective priority and its
-secondary labels. Filters select by the [situation](/docs/concepts#situations-not-statuses)
+Every open task, in tree order unless `--sort` says otherwise, with its situation, the age
+of its last update, its effective priority and its secondary labels. Filters select by the [situation](/docs/concepts#situations-not-statuses)
 word, or by the `active` label, and combine with OR:
 
 | Filter        | Selects                                         |
@@ -244,7 +711,8 @@ word, or by the `active` label, and combine with OR:
 | `--blocked`   | blocked by a dependency                         |
 | `--waiting`   | paused, waiting for their assignee              |
 | `--assigned`  | assigned to someone and not paused              |
-| `--held`      | held by a claimed or assigned ancestor          |
+| `--held`      | held by a claimed, assigned or waiting ancestor |
+| `--pending`   | waiting for an outside event the tree declares  |
 | `--working`   | claimed                                         |
 | `--active`    | a claimed task beneath them (the label, not a situation) |
 | `--parked`    | `BACKLOG` with started work                     |
@@ -260,6 +728,147 @@ the ready set for you also holds tasks assigned to you — `assigned alice`,
 `waiting for alice` — and tasks whose finish gate is satisfied (`closable`).
 `--scope`, `--all` and `--local` work as for `ready`.
 
+`--priority <level>` keeps the tasks whose effective priority is at least that level, an
+inherited level counting, and narrows what the situation filters select instead of joining
+them: `list --blocked --priority high` is the blocked tasks that are high or urgent, and
+`list --priority urgent` every urgent task whatever its situation. A level outside `urgent`,
+`high`, `normal` and `low` exits `2`.
+
+`--where <key>` keeps the tasks that carry that key of the project's own
+([`custom_fields`](/docs/reference/configuration#custom_fields)), and `--where <key>=<value>`
+those that carry it with that value. A value compares as text with a single value, so a
+hand-written `pr: 12` and `pr: "12"` as `tasks set` writes it both match `--where pr=12`, and
+`true`, `false` and `null` match by those words; a list or a mapping matches only
+`--where <key>`. The text is that of the value as YAML reads it, not of the characters in the
+file: a number written by hand as `1.50` or `0x1F` matches `1.5` or `31`. What `tasks set`
+writes is a string, and matches as it was typed. The option repeats, and every one must hold; like `--priority` it narrows
+what the situation filters select. `list` keeps the configured `scope` and spans the
+projects the tree lists, so a hook that asks which task belongs to the branch it is on passes
+`--all` and `--local`, since another repository's branch of the same name is not this one:
+
+```sh
+tasks list --all --local --where branch=$(git branch --show-current) --json
+```
+
+A defined field (`--where status=DONE`) or a name that is not a key exits `2`; the JSON keeps
+its shape.
+
+`--event <name>` keeps the tasks that [wait](#tasks-wait-and-tasks-unwait) for that outside
+event, whatever their situation: a deferred waiting task reads `parked` or `backlog` and is
+selected all the same, where `--pending` selects the situation alone. It narrows what the
+other filters select, like `--where`, and the two serve a project's own scripts: the task of
+the current branch that waits for its commit is
+
+```sh
+tasks list --all --local --event landing --where branch=$(git branch --show-current) --json
+```
+
+With it a project's own hook can let the commit close the task. The CLI knows nothing of
+commits; the script does, and it acts under the committer's name:
+
+```sh
+#!/bin/sh
+# .git/hooks/post-commit: the commit closes the task that waited for it.
+export TASKS_ACTOR=alice
+branch=$(git branch --show-current) || exit 1
+[ -n "$branch" ] || exit 0
+sha=$(git rev-parse --short HEAD) || exit 1
+found=$(tasks list --all --local --event landing --where "branch=$branch" --json) || exit 1
+ids=$(printf '%s\n' "$found" | jq -r '.tasks[].id') || exit 1
+status=0
+for id in $ids; do
+  tasks done "$id" -m "committed as $sha" || status=1
+done
+exit $status
+```
+
+A `done` that is refused leaves the others to be closed and makes the hook exit non-zero;
+git keeps the commit all the same, and the refusal on standard error says what stays open.
+A `git` call that fails ends the hook with a failure before any task is listed, so no task
+is closed without the commit that closed it; a detached checkout has no branch, and the hook
+closes nothing there.
+
+A name the tree does not list selects whatever still waits for it; a tree that declares no
+events answers with no task, exit `0`.
+
+The UPDATED column, in every overview, is the time since the task's manifest was last
+written by the tool, as a compact age: `3h`, `2d`, `5w`, `4mo`, `1y`. Transitions, `note`,
+`assign`, `priority` and `move` write the manifest; `state` and a narrative `log` entry write
+workspace files and leave it as it is. `--sort created` and `--sort updated` order the rows by
+that timestamp, newest first, `--reverse` oldest first, and a CREATED column joins UPDATED
+while `created` is the key. `--updated-before <when>` keeps the tasks not written since then,
+`--created-since <when>` those created from then on (CREATED shown), each narrowing what the
+other filters select; `<when>` is the grammar of `log --since`: a timestamp, a date, or a
+duration back from now (`30m`, `12h`, `7d`, `2w`). `list --waiting --updated-before 2w` is the
+paused tasks nobody has touched for two weeks, `list --created-since 7d` the week's new tasks,
+`list --sort updated --reverse` the whole tree with the longest untouched first. The JSON is
+unchanged: the rows in the order asked for, `created` and `updated` on each task as before.
+`--reverse` without `--sort`, a `--sort` key other than the two, or a bound outside the
+grammar exit `2`.
+
+An overview prints the PRIORITY and LABELS columns only when some row has something there —
+a level other than `normal`, a label — so a listing where every priority is `normal` and
+nothing is labelled gives their width to the titles; one such row brings its column back. A
+level that an ancestor gives reads as the level itself, the one the task is worked at; `show`
+gives the task's own level beside it, and `index.md` writes `high (inherited)`.
+
+In a terminal, an overview fits the window, and no row of it wraps. What says least gives way
+first: the tasks a situation or a label lists are named fewer and the rest counted
+(`blocked by token-schema and 2 more`), down to the count alone (`blocked by 3 tasks`), while
+`show` names them all. A task that waiting cannot help is never left out of such a list: it is
+named first (`blocked by old-exporter (cancelled) and 2 more`) or counted by its reason
+(`blocked by 3 tasks, 1 cancelled`), and no column is cut through it. Then SITUATION, TITLE and
+LABELS give way together, the widest first,
+down to 40, 24 and 20 columns, cut with an ellipsis, so that no one long cell costs every row
+its title; a situation is that long only when it holds free text or a long name: the event of
+a wait, an actor, a holder. The ID, age and priority columns keep their width until the whole
+row is cut: a window narrower than all that cuts each row at its edge, the end of the row
+first, rather than wrap it, and in a very narrow one the cut reaches them too. Widen the
+window, or show less of the tree (`--scope`, `--top`, `--ids short`). Output that is piped or redirected is never cut, and
+neither is `--json`. The same holds for `ready`, `tree` and `mine`.
+
+#### Naming tasks in a listing
+
+`list`, `ready` and `mine` name each task by its id in full, under ID. That never changes
+with the window: where a table is too wide, the lists, the title and the labels give way,
+not the id. With ids as long as `ops/ledger-reconciliation/daily-close-export`, a terminal of
+80 columns cannot hold such a table without cutting its rows at the edge, and then the line
+under it names the way out:
+
+```txt
+wider than this terminal; --ids short prints the shortest name of each task
+```
+
+**`--ids short`** names each task by the shortest name the command line accepts for it,
+and heads the column TASK, so ID always stands over whole ids:
+
+```sh
+tasks ready --ids short
+```
+
+```txt
+TASK                        SITUATION          UPDATED  TITLE
+chargeback-evidence-upload  waiting for alice  1h       Upload chargeback evide…
+refund-round-rounding       waiting for alice  1h       Round refunds to the ce…
+daily-close-export          waiting for alice  1h       Export the daily close …
+```
+
+The short name is the task's last name, or as many of its last names as tell it from
+another task that ends alike (`ledger-reconciliation/monthly-export` beside
+`payments-reconciliation/monthly-export`); a task of a listed project keeps its alias
+(`api:retry-log`). It is judged against every live task of the tree, shown or not, so
+what a listing prints can be typed as it stands. It names the task for now: a task created
+later with the same last name makes it ambiguous, while the id in full stays good. The
+form is yours to ask for, in a terminal or piped; `--ids full` is the default, said
+aloud. `--json` carries the id in full either way, and `tree`, which names tasks beneath
+the line of their group, does not take the option. A form other than the two exits `2`.
+
+The tasks a row mentions are named so whatever `--ids` says, in every overview `tree`
+included: the holder (`held by auth-rework`), the blocking tasks
+(`blocked by token-schema, ledger-reconciliation/monthly-export`) and the joins under a task in
+`tree` (`↳ after index-docs (not-done)`). The JSON keeps those ids whole, and so does
+[`index.md`](#tasks-reindex), which is read in the repository, beside no command line.
+
 `--depth <n>` keeps the tasks at most *n* levels of containment deep, and `--top` is
 `--depth 1`: the top level alone — the epics, each with its `open 2/5` progress, and the
 tasks that stand on their own. The depth counts task ancestors within the scope, so
@@ -271,37 +880,70 @@ within the depth, and the footer names the limit (`12 tasks · depth 1`). `--top
 ### `tasks tree`
 
 ```sh
-tasks tree [--scope <path>] [--all] [--local] [--depth <n> | --top] [--resolved] [--json]
+tasks tree [--scope <path>] [--all] [--local] [--depth <n> | --top] [--resolved] [--sort created|updated] [--reverse] [--json]
 ```
 
 Open tasks nested by containment, with each task's `finishes_after` joins listed under
-it (`↳ after search (not-done)`), tagged with their project. `--resolved` includes done
-and cancelled tasks, so an open parent keeps its finished children beneath it. `--depth <n>`
-and `--top` work as for `list`: `tasks tree --top` is the top level alone, and
-`tasks tree --scope auth-rework --depth 2` the epic with its direct children. The JSON is
-the same flat collection as `list`: every task carries `parent`.
+it (`↳ after search (not-done)`), each by its shortest name and tagged with its project. Two or more siblings that share
+a group directory or a project alias are gathered under one dimmed line naming it (`ops/`,
+`backend:`), each named by the path below it, as `index.md` lists a group; a prefix only one
+of them shows stays on its line (`platform/ci-pipeline`), as a file browser compacts a folder
+with a single entry. `--resolved` includes done and cancelled tasks, so an open parent keeps
+its finished children beneath it. `--depth <n>` and `--top` work as for `list`:
+`tasks tree --top` is the top level alone, and `tasks tree --scope auth-rework --depth 2` the
+epic with its direct children; a group is not a level. `--sort created` or `--sort updated`
+orders siblings by that timestamp, newest first, `--reverse` oldest first, the nesting
+unchanged and a group line standing where its first task sorts; the UPDATED column is as for
+`list`, and CREATED joins it under `--sort created`. The JSON is the same flat collection as
+`list`: every task carries `parent`, and no line stands for a group.
 
 ```txt
-TASK               SITUATION          PRIORITY          LABELS          TITLE
-auth-rework        open 1/2                             active          Rework authentication
-  wire-refresh     working by agent                     live            Wire the refresh endpoint
-release            backlog            urgent            assigned alice  Release 2.0
+TASK            SITUATION         UPDATED  PRIORITY  LABELS          TITLE
+auth-rework     open 1/2          3h                 active          Rework authentication
+  wire-refresh  working by agent  3h                 live            Wire the refresh endpoint
+ops/
+  renew-certs   ready             1d                                 Renew the TLS certificates
+  rotate-keys   assigned alice    3d                                 Rotate the signing keys
+release         backlog           2w       urgent    assigned alice  Release 2.0
   ↳ after search (not-done)
-search             open 0/3           high                              Full-text search
-  index-docs       ready              high (inherited)                  Index documents
+search          open 0/3          5d       high                      Full-text search
+  index-docs    ready             5d       high                      Index documents
+
+7 tasks
 ```
 
 ### `tasks log --since`
 
 ```sh
-tasks log --since <when> [--local] [--archived] [--json]
+tasks log --since <when> [--actor <actor>] [--scope <path>] [--local] [--archived] [--oneline] [--json]
 ```
 
 Log entries since a time, across the local tree and every listed project, oldest first.
 `<when>` is an ISO timestamp (`2026-09-21T09:14:00Z`), a UTC date (`2026-09-21`), or a
-duration back from now: `30m`, `12h`, `7d`, `2w`. `--local` reads the local tree only.
-`--archived` includes the archived tasks' entries, under their former ids; the human form
-marks them `(archived)`. Appending an entry is [`tasks log <task>`](#tasks-log).
+duration back from now: `30m`, `12h`, `7d`, `2w`. `--actor <actor>` keeps one actor's
+entries; `--scope <path>` those of a task or group of the local tree and everything
+beneath it — what happened under an epic this week — and, like a scope on an overview,
+keeps the listing to that tree (exit `3` when the path names nothing); the two combine.
+`--local` reads the local tree only. `--archived` includes the archived tasks' entries,
+under their former ids; the human form marks them `(archived)`. Appending an entry is
+[`tasks log <task>`](#tasks-log).
+
+Each entry prints as a block: its time and author, the task, then its text. **`--oneline`**
+prints one line per entry instead — its age, who made it, the task, and the first line of
+its text, which names what happened — so a working day reads as a screen:
+
+```txt
+20h  alice            ops/payments/refund-round  new: TODO
+3h   agent            ops/payments/refund-round  claim: TODO → IN_PROGRESS
+2h   agent via alice  ops/payments/refund-round  handoff alice: IN_PROGRESS → PAUSED
+40m  alice            docs/onboarding-checklist  Compared the three retry schedule…
+```
+
+In a terminal the text is cut to the window, down to a lone `…`, and the ids never are;
+where not even the gap and the `…` fit after the longest id, the text is left out of the
+lines. A line runs over only when its id and the columns before it are wider than the window
+alone. Piped, nothing is cut.
+`--oneline` shapes the listing for a person only: the JSON is the same with and without it.
 
 ### `tasks dep list` and `tasks after list`
 
@@ -310,9 +952,11 @@ tasks dep list <task> [--json]
 tasks after list <task> [--json]
 ```
 
-Each reference in `depends_on` (or `finishes_after`), whether it is satisfied, and why
-not. Each list is judged by its own gate: a `CANCELLED` task satisfies `finishes_after`,
-never `depends_on`. See [`tasks dep`](#tasks-dep-and-tasks-after).
+Each reference in `depends_on` (or `finishes_after`), named as the command line takes it
+(the JSON carries both: `ref` as stored and `task` as the command line takes it, `null`
+when no alias names its tree), whether it is satisfied, and why not. Each list is judged
+by its own gate: a `CANCELLED` task satisfies `finishes_after`, never `depends_on`. See
+[`tasks dep`](#tasks-dep-and-tasks-after).
 
 ## Transitions
 
@@ -323,6 +967,7 @@ takes the task as its first argument and these options:
 | ---------------------- | -------------------------------------------------------------------------------------------- |
 | `-m`, `--message <text>` | The text of the log entry: history. **Required** by `pause`, `handoff`, `done`, `cancel` and `reopen`. An input for whoever works next goes under `## Notes` with [`tasks note`](#tasks-note), not only here. |
 | `--force`              | Override what the command's row below lists, and nothing else. Recorded in the log entry.   |
+| `--dry-run`            | On `schedule`, `defer` and `cancel`, the three that reach the subtree: [preview the cascade](#previewing-a-cascade) and write nothing into the tree. |
 | `--json`               | Print the task object with its derived conditions; see [transition results](/docs/reference/json-contract#transition-results). |
 
 **Writes** the task's frontmatter (status, claim fields, assignee or priority, and
@@ -344,15 +989,16 @@ would read as a log heading or a conflict marker is refused (exit `2`), as for `
 **Authorization.** A claimed task whose claim is live or unknown is transitioned only by
 its claimant: the same actor and, when the claim has a session, the same session (a claim
 without a session admits the same actor from any session). An assigned task that nobody
-claims, or whose claim is orphaned, is transitioned only by its assignee or the assignee of
-an ancestor. Anything else may be transitioned by anyone. A refusal is exit `4` with
+claims, or whose claim is orphaned, is transitioned only by its assignee, the assignee of
+an ancestor, or an [owner](/docs/reference/configuration#owners) of the tree when its
+`config.yml` names any. Anything else may be transitioned by anyone. A refusal is exit `4` with
 `details.kind` `authorization`. See [authorization and force](/docs/concepts#sessions-and-liveness).
 
 | Command               | From → to                                                               | Also requires                                                                 | `--force` overrides                                   |
 | --------------------- | ----------------------------------------------------------------------- | ----------------------------------------------------------------------------- | ----------------------------------------------------- |
 | `schedule`            | `BACKLOG` → `PAUSED` with a `state.md`, else `TODO`                      | no `BACKLOG` ancestor                                                         | authorization                                         |
 | `defer`               | `TODO`, `PAUSED` → `BACKLOG`                                             | no live or unknown claim beneath that is not yours                            | authorization, claims beneath                         |
-| `claim`               | `BACKLOG`, `TODO`, `PAUSED` → `IN_PROGRESS`                              | start gate; parent open; no `BACKLOG` ancestor; no claimed or assigned ancestor (a takeover skips these) | authorization, a live or unknown claim, start gate, hold |
+| `claim`               | `BACKLOG`, `TODO`, `PAUSED` → `IN_PROGRESS`                              | start gate; parent open; no `BACKLOG` ancestor; no claimed, assigned or waiting ancestor (a takeover skips these); a message when the task waits | authorization, a live or unknown claim, start gate, hold |
 | `pause`               | `IN_PROGRESS` → `PAUSED`                                                 | `state.md` exists; message                                                    | authorization                                         |
 | `release`             | `IN_PROGRESS` → `TODO`                                                   | no `state.md`                                                                 | authorization                                         |
 | `done`                | any open → `DONE`                                                        | start gate; finish gate; message                                              | authorization, start gate                             |
@@ -362,14 +1008,48 @@ an ancestor. Anything else may be transitioned by anyone. A refusal is exit `4` 
 | `assign <actor>`      | any open, unchanged                                                      |                                                                               | authorization                                         |
 | `unassign`            | any open, unchanged                                                      | an assignee to clear                                                          | authorization                                         |
 | `priority <level>`    | any open, unchanged                                                      | `urgent`, `high`, `normal` or `low`                                           | authorization                                         |
+| `wait <event>`        | `BACKLOG`, `TODO`, `PAUSED`, unchanged                                   | `events` declared; a listed event; a listed `--by`                            | authorization                                         |
+| `unwait`              | `BACKLOG`, `TODO`, `PAUSED`, unchanged                                   | a wait to end; message                                                        | authorization                                         |
 
 Nothing overrides the finish gate, the `state.md` rules, a resolved parent, a `BACKLOG`
 ancestor, or a missing message.
 
+#### Previewing a cascade
+
+`schedule`, `defer` and `cancel` reach every task beneath the one they name and report it
+afterwards; the CLI never prompts. `--dry-run` shows the reach first. It does everything
+the real run does before its first write: it records the session's heartbeat, takes the
+tree's lock and reads the tree again inside it, and runs every check — the message `cancel`
+requires, authorization, the claims beneath. Then nothing is written into the tree, not
+even `index.md`, and the exit code is the one the real run would have, so a script
+branches on it the same way with or without the flag; a lock another command holds past
+the wait refuses both alike (exit `4`, `locked`):
+
+```sh
+tasks cancel ops/payments -m "moved to the provider" --dry-run
+```
+
+```txt
+• cancel ops/payments would go TODO → CANCELLED; dry run, nothing was written
+  would cascade to ops/payments/refunds, ops/payments/chargebacks
+  ! would strand dependents: billing/reminders
+```
+
+When the real run would be refused, the dry run is refused the same way, exit code and
+`details.kind` included. A refusal met once the task's status allows the command —
+authorization, a `BACKLOG` ancestor above a `schedule`, a live claim beneath — names the
+reach beside it: a cascade stopped by a live claim is exit `4`, `cascade-claim`, with
+`details.claims` as always and `details.cascaded` listing what the cascade would have
+reached. An earlier refusal — a missing `-m`, a task that is not there, a status the
+command does not apply to — starts no cascade and is exactly the real run's. With
+`--force` the preview is of the forced run. Under `--json` a successful dry run is the
+task object as it stands plus `dry_run: true` and `cascaded`; `--fields` trims it like any
+task object, so name those two keys to keep them.
+
 ### `tasks schedule`
 
 ```sh
-tasks schedule <task> [-m <text>] [--force] [--json]
+tasks schedule <task> [-m <text>] [--dry-run] [--force] [--json]
 ```
 
 Put a `BACKLOG` task on the plan: `PAUSED` when it has a `state.md` (work had started),
@@ -380,7 +1060,7 @@ ancestor to schedule instead.
 ### `tasks defer`
 
 ```sh
-tasks defer <task> [-m <text>] [--force] [--json]
+tasks defer <task> [-m <text>] [--dry-run] [--force] [--json]
 ```
 
 Take a `TODO` or `PAUSED` task off the plan. **Cascades**: every open descendant goes to
@@ -414,23 +1094,36 @@ refused for a live or unknown claim (`authorization`), and for your own claim in
 session (`already-claimed`).
 
 `--next` decides under the tree lock, so agents running it at once get different tasks.
+The configured scope is read there too: one changed while the command waited for the lock
+decides what it takes, and takes listed projects out when it comes into force.
 It fails with exit `3` when nothing is ready, and, as `ready` does, when `--scope` names no
 task or group of the local tree: a mistyped scope claims nothing, in no tree. When the
 claimed task has open descendants, the result reports how many it now holds (`holds`).
 
 **Fails** with exit `4` for an unsatisfied start gate (`start-gate`, with `blocked_by`),
-a claimed or assigned ancestor (`held`), a `BACKLOG` ancestor (`backlog-ancestor`), a
+a claimed, assigned or waiting ancestor (`held`), a `BACKLOG` ancestor (`backlog-ancestor`), a
 resolved ancestor (`resolved-ancestor`), and an illegal status (`illegal-transition`).
+
+A waiting task is claimed only with `-m`: the claim ends the wait, and the message is the
+reason work resumes (`-m "review comments to address"`). Without it the claim is exit `2`,
+with or without `--force`.
 
 ### `tasks pause`
 
 ```sh
-tasks pause <task> -m <text> [--force] [--json]
+tasks pause <task> -m <text> [--until <event> [--by <actor>]] [--force] [--json]
 ```
 
 Stop working on a claimed task; the resume point stays. Clears the claim. Refused while
 the task has no `state.md` (`missing-state`): write it first with
 [`tasks state`](#tasks-state). This refusal is what guarantees a resume point.
+
+`--until <event>` pauses the task into a [wait](#tasks-wait-and-tasks-unwait): `pause` and
+`wait` in one log entry, `pause until landing (alice): IN_PROGRESS → PAUSED`. The task then
+reads `pending landing (alice)` instead of going back to `ready`, and whoever could write
+to it still can. Use it when the next step is taken outside the tree — a person's commit, a
+merge, a deploy, an answer in chat — and the tree declares an event for it; with `handoff`
+the task would pass to that person, and the next review comment would find it locked.
 
 ### `tasks release`
 
@@ -455,7 +1148,7 @@ must be `DONE` or `CANCELLED`. Clears the claim. Never cascades.
 ### `tasks cancel`
 
 ```sh
-tasks cancel <task> -m <text> [--force] [--json]
+tasks cancel <task> -m <text> [--dry-run] [--force] [--json]
 ```
 
 Decide not to do a task. **Cascades**: every open descendant is cancelled and its claim
@@ -463,6 +1156,8 @@ cleared; `finishes_after` is ignored. A live or unknown claim beneath that is no
 refuses the command (`cascade-claim`). The result lists as `dependents` every open task whose `depends_on`
 names a task it cancelled — here and in listed projects — because those are now
 [stranded](/docs/reference/gates#cancelled-dependencies-are-stranded).
+`--dry-run` [shows all of it first](#previewing-a-cascade): the tasks it would cancel and
+the dependents it would strand.
 
 ### `tasks reopen`
 
@@ -515,12 +1210,64 @@ tasks priority <task> <level> [-m <text>] [--force] [--json]
 Set `priority` to `urgent`, `high`, `normal` or `low`. Descendants inherit the higher of
 their own level and their ancestors' as their effective priority.
 
+### `tasks wait` and `tasks unwait`
+
+```sh
+tasks wait <task> <event> [--by <actor>] [-m <text>] [--force] [--json]
+tasks unwait <task> -m <evidence> [--force] [--json]
+```
+
+`wait` makes an open task that nobody claims wait for an outside event the tree declares
+under [`events`](/docs/reference/configuration#events): the task reads
+`pending <event> (<actor>)`, leaves `ready`, and **holds** its subtree, so the result
+reports `holds` when open descendants exist. It needs no `state.md`: a task that was never
+started can wait for a third party. `--by` names the actor expected to make the event
+happen. It gives them nothing and takes nothing from anyone: a wait changes who is waited
+for, never who may write. Waiting for the same event on the same actor again only writes
+the log entry. Another event, or another actor, replaces the wait, which ends the one in
+place, so it needs `-m` with why that wait is over, and `--force` does not stand in for it;
+the entry names the wait it replaced, the message beneath:
+
+```txt
+## 2026-11-27T16:40:02Z agent s:7f3a
+wait: answer (bob)
+waited for landing (alice) since 2026-11-25T23:48:15Z
+landed as abc123; bob owes the release note
+```
+
+A task that is being worked takes its wait with [`tasks pause --until`](#tasks-pause).
+
+`unwait` ends the wait and leaves the status: the event happened, or the wait no longer
+applies. The message is required and is the evidence: `-m "the partner answered on the
+26th: the feed format is confirmed"`. The log entry names the wait it ended, so the history
+reads: waited for this, since then, over because of that.
+
+```txt
+## 2026-11-26T09:12:40Z agent s:7f3a
+unwait
+waited for partner-answer since 2026-11-19T10:04:11Z
+the partner answered on the 26th: the feed format is confirmed
+```
+
+A wait also ends when the task is claimed (with `-m`, the reason work resumes), done or
+cancelled; `cancel` ends the wait of every task it cancels. Nothing else ends one:
+`handoff`, `assign`, `unassign`, `priority`, `defer`, `schedule`, `move` and the dependency
+edits leave it as it is, and the CLI never ends a wait by itself.
+
+**Fails** with exit `2`, writing nothing, in a tree that declares no `events`, for an event
+the tree does not list (the error names the ones it lists and the file), for a `--by`
+the [roster](/docs/reference/configuration#actors) does not list, and for a `wait` that
+replaces a wait without `-m`; `--force` lifts none of these. `wait` on a task that is being worked is exit `4` (`illegal-transition`), and so is
+`wait` on a task whose `task.md` records a claimant whatever its status, a hand edit's leftover
+(`claimed_by` in the details); and
+`unwait` on a task that waits for nothing is exit `4` (`not-waiting`).
+
 ## Structure
 
 ### `tasks new`
 
 ```sh
-tasks new <path> <title…> [--backlog] [--assign <actor>] [--priority <level>] [--json]
+tasks new <path> <title…> [--backlog] [--assign <actor>] [--priority <level>] [--description <text>] [--edit] [--json]
 ```
 
 | Argument / option    | Meaning                                                                          |
@@ -530,22 +1277,86 @@ tasks new <path> <title…> [--backlog] [--assign <actor>] [--priority <level>] 
 | `--backlog`          | Create it in `BACKLOG`, not yet scheduled.                                       |
 | `--assign <actor>`   | Set the assignee, who must act on it next; a listed actor when the tree that holds the task lists [actors](/docs/reference/configuration#actors). |
 | `--priority <level>` | `urgent`, `high`, `normal` (default) or `low`.                                    |
+| `--description <text>` | Write the text under `## Description` of the new `task.md`.                    |
+| `--edit`             | Once the task is created, open its body in `$VISUAL`, else `$EDITOR`, and write back what the editor saved, as [`tasks edit`](#tasks-edit) does. |
 
 Creates the task in `TODO` — in `BACKLOG` with `--backlog`, and always under a `BACKLOG`
 parent. Groups on the way are created on demand, and an existing group at the path
-becomes the task, its tasks now the task's children.
+becomes the task, its tasks now the task's children. When that happens the confirmation
+says so — `! ops/payments was a group: the 2 tasks in it are now its children` — and names
+the way back, [`tasks delete ops/payments --keep-children`](#tasks-delete), for a path
+typed by mistake.
 
 **Writes** `<path>/task.md` with a scaffolded body (`## Description`,
-`## Acceptance criteria`, `## Notes`) and a `log.md` entry `new: TODO`. Fill in the body
-with an ordinary edit at the `path` in the result.
+`## Acceptance criteria`, `## Notes`) and a `log.md` entry `new: TODO`. The confirmation
+prints the path of `task.md`. Fill in the body with `--description`, with `--edit` or
+[`tasks edit`](#tasks-edit), or with an ordinary edit of the file at the `path` in the
+result. `--edit` with neither `VISUAL` nor `EDITOR` set is refused before anything is
+created (exit `2`). Once the editor has started, the task exists whatever it does: when
+the editor fails or saves nothing, the error says so and names `tasks edit <task>` to open
+the body again (`details.created`); when the task is no longer there by the time the editor
+closes (moved, deleted, or another created at its path), the error says that instead, and
+where your text was kept; wording a task you have just created needs no
+authorization, so `--assign agent --edit` works.
+
+The path is the task's id from then on, so nothing is named for you, and the errors say
+what to type. One argument that is no path was meant as the title: the answer says that
+the path is what is missing, with an example made from the title. A path that ends with
+`/` names where the task goes and stops short of the task: it stays an error, and proposes
+the full path whose last name comes from the title
+(`tasks new ops/payments/typed-the-group "Typed the group"`), for you to accept or
+change; `details.suggestion` carries it, or `null` when the title holds nothing a path may
+(another script). An invalid path is answered with the rule in words beside the pattern.
 
 **Fails** with exit `4` when a task already exists there (`exists`), the path is
 reserved by an archived task (`reserved`; purge or restore it), an ancestor is resolved
 (`resolved-ancestor`) or has a malformed `task.md` (`malformed-ancestor`), a file or a
 symbolic link sits on the path (`path-blocked`), or `--backlog` would put open, scheduled
-tasks under an unscheduled one (`backlog-invariant`); with exit `2` for an empty or
-multi-line title, a `--priority` outside the four levels, a `--assign` that fails the actor
-pattern, or one that names an actor the tree's roster lacks.
+tasks under an unscheduled one (`backlog-invariant`); with exit `2` for a missing, empty or
+multi-line title, a path that ends with `/`, an empty `--description`, a `--priority`
+outside the four levels, a `--assign` that fails the actor pattern, or one that names an
+actor the tree's roster lacks.
+
+### `tasks edit`
+
+```sh
+tasks edit <task> [--force] [--json]
+```
+
+Open the body of the task's `task.md` — its definition — in `$VISUAL`, else `$EDITOR`, and
+write back what the editor saved. The frontmatter is not part of what you edit: its fields
+change through their commands. The write is one of `task.md` like any other: `updated` is
+set and the frontmatter comes back in canonical form; there is no transition.
+
+The editor works on a copy, with no lock held, since an editing session can last minutes.
+The write-back takes the lock and is **refused with `body-changed`** (exit `4`) when the
+body changed meanwhile — a `note`, another edit, a hand edit — so nobody's text is
+overwritten; your edit is kept in a file the error names (`details.kept`). The write goes
+to the task the editor was opened for, looked up again by its full id, never by the
+argument: a task deleted, moved or archived meanwhile is not found (exit `3`), nothing is
+written, and your edit is kept the same way. So is a task moved away while another was
+created at its id (`task-replaced`): a path names whatever lies at it, so the write also
+checks that the task's directory is the one the editor was opened for, and a task moved
+away and back is still itself. An unchanged save writes nothing and says so, once the same
+check has found the task still there (else it is refused the same way, the copy kept),
+and `--json` answers with the task as it is once the editor has closed, with whatever
+another command changed meanwhile; an empty save is refused (exit `2`), and so is a missing
+editor; an editor that exits non-zero abandons the edit (`editor`, exit `4`).
+
+The editor has the terminal. When stdout is redirected — `tasks edit <task> | less` — it
+draws on stderr, so stdout carries the answer and nothing else. Under `--json` a stream
+that is not a terminal never receives a byte from the editor, so the one document on stdout,
+or the error on stderr, stays parseable: each of the editor's streams goes to ours when that
+is a terminal, else to the controlling terminal, else (its stdout) to our stderr when that
+is a terminal, else into a pipe the command reads — dropped when the editor succeeds, its
+end carried as `details.output` when it fails. The same holds for `new --edit` and
+`state --edit`.
+
+The edit is authorized as every other write to a task, checked before the editor opens:
+an owner, the assignee or the assignee of an ancestor on an assigned task, the claimant
+on one under a live claim. `--force` overrides that, and a forced edit, or one that went
+past an orphaned claim, adds a `log.md` entry saying so (`edit (forced)`); an ordinary
+edit adds none. `--json` prints the task object with derived conditions.
 
 ### `tasks dep` and `tasks after`
 
@@ -570,11 +1381,53 @@ close a cycle (exit `4`, `cycle`, with the cycle). Adding a reference already pr
 changes nothing. A `CANCELLED` target is accepted and said so: `dep add` prints that the task
 is now [stranded](/docs/reference/gates#cancelled-dependencies-are-stranded), since cancelled
 work never satisfies a dependency (an `after add` on one is satisfied and says nothing).
-`rm` accepts a reference as stored or as `add` would resolve it, and fails with exit `3`
+`rm` takes a reference as `dep list` prints it (what `add` would resolve it to), or as stored, and fails with exit `3`
 when the task does not hold it. `--force` overrides authorization only.
 
 **Writes** the field, `updated`, and a log entry such as
 `dep add: auth-rework/token-schema`.
+
+### `tasks set` and `tasks unset`
+
+```sh
+tasks set <task> <key>=<value>… [--force] [--json]
+tasks unset <task> <key>… [--force] [--json]
+```
+
+Write and remove the project's own frontmatter keys (`custom_fields`): the facts a project
+keeps on a task for its own rules, such as the branch or the pull request. The CLI writes
+such a key only when a command names it, and reads no meaning into it.
+
+```sh
+tasks set payments/refund branch=feature-x pr=12
+tasks unset payments/refund pr
+```
+
+`set` writes each value as a string, in canonical form: `pr=12` writes `pr: "12"`. A key
+already there keeps its place; a new one goes after the others; the keys the call does not
+name stay as they were. Every pair or key of one call is one write and one log entry. A
+value that is already so, or a key the task does not carry, changes nothing: no write, no
+entry, exit `0`, and the confirmation says so.
+
+`set` **refuses** with exit `2` a defined field (the message names the command that writes
+it: `status` the transitions, `priority`, `dep`, `after`, `assign`; for `created`,
+`updated` and the claim fields, that the CLI maintains them), a name that is not a key
+(letters, digits, `_` and `-`, starting with a letter or `_`), an empty value (`unset`
+removes a key) and a value with a line break; when
+[`custom_fields`](/docs/reference/configuration#custom_fields) lists keys, a key outside the
+list, naming the list and the file. It refuses with exit `4` and `collection` to replace a
+key that holds a list or a mapping: that stays a hand edit, and `unset` removes it.
+`unset` removes any key of the project's own, listed or not, so a key `validate` reports
+as `undeclared-key` goes without a hand edit.
+
+Both are authorized as every other write to a task, whatever its status: an owner, the
+assignee or the assignee of an ancestor on an assigned task, the claimant on one under a
+live claim; `--force` overrides that and is recorded in the entry. `--json` prints the task
+object with derived conditions, `custom_fields` as written.
+
+**Writes** the keys, `updated`, and a log entry such as `set: branch=feature-x pr=12` or
+`unset: pr`; a value with whitespace in it is shown as a JSON string (`review="waiting on
+QA"`).
 
 ### `tasks move`
 
@@ -598,9 +1451,13 @@ then in every other tree the command can write — the local tree and the trees 
 one tree at a time under each tree's lock, keeping each reference's project path and
 replacing its id. References found in trees it can read but not write are reported as
 not rewritten; they resolve as `missing` until someone edits them. A listed tree that
-cannot be written does not fail the move: its references are reported too. Run `move`
-from the tree that lists the others — the tracker, in a multi-repository layout — and it
-reaches every reference the tooling can see.
+cannot be written does not fail the move: its references are reported too. A listed tree
+that is not checked out here is not searched at all, so a reference it holds is neither
+rewritten nor reported; when it returns, run `tasks validate` there: it names the reference
+dangling, and the repair is `tasks dep add` of the new target followed by `tasks dep rm` of
+the stale reference (`after add`, then `after rm`, for a finish gate), since adding alone
+leaves the stale reference blocking. Run `move` from the tree that lists the others — the tracker, in
+a multi-repository layout — and it reaches every reference the tooling can see.
 
 **Under a `BACKLOG` parent**, the moved subtree is deferred, as `defer` would do it:
 `state.md` and assignees are kept, claims are cleared.
@@ -677,7 +1534,10 @@ set; with exit `4` when the write is not yours to make (`authorization`: a live 
 its claimant's, an unclaimed assigned task its assignee's; `--force` overrides it, and
 unlike a forced transition a forced `state` write leaves no log entry), when the editor
 exits non-zero (`editor`; nothing is written), or when `state.md` changed while you edited
-(`state-changed`; your text is kept, and the error says where).
+(`state-changed`; your text is kept, and the error says where). The write goes to the task
+the argument named when the command started: one deleted, moved or archived meanwhile is not
+found (exit `3`), and so is one moved away while another task was created at its id
+(`task-replaced`); your text is kept as well.
 
 ### `tasks log`
 
@@ -692,13 +1552,19 @@ conflict marker is refused (exit `2`). Listing entries is
 [`tasks log --since`](#tasks-log---since).
 
 ```sh
-tasks log <task> [--archived] [--json]
+tasks log <task> [--since <when>] [--actor <actor>] [--archived] [--oneline] [--json]
 ```
 
 Without text, the task's own entries, oldest first, in the shape of
 [`log --since`](#tasks-log---since): the way to read one task's history without opening
-`log.md`. `--archived` reads the log of a task under `.archive/`, by its former path in
-full; appending to an archived task is refused (exit `2`), restore it first.
+`log.md`. For a person the task is named once, above its entries; each entry is headed by
+its time and author, and its first line, which says what happened, is the emphasised one.
+A listing across tasks keeps the id on every entry. Entries come in the file's order, where `log --since` orders by time. `--since <when>` keeps the entries at or after a time, in the grammar of
+`log --since`; `--actor <actor>` those one actor wrote (an entry made on their behalf
+under `--as` counts as theirs). `--archived` reads the log of a task under `.archive/`,
+by its former path in full; appending to an archived task is refused (exit `2`), restore
+it first. `--oneline` prints one line per entry, as for `log --since` and without the task,
+which every entry shares; with a text to append it is refused (exit `2`).
 
 ### `tasks note`
 
@@ -708,7 +1574,8 @@ tasks note <task> "<text>" [--json]
 
 Append a note under `## Notes` of the task's `task.md`, dated and attributed —
 `- 2026-11-15, maria: option (b), digest only by default`, `maria via agent` under `--as` —
-and log it as `note` with the text. The one edit of a body the CLI makes: the heading is
+and log it as `note` with the text. The one text the CLI itself adds to a body
+([`tasks edit`](#tasks-edit) writes back the one you edited): the heading is
 created at the end of the body when it is missing, a list under it is continued, prose gets
 a blank line first, and the rest of the body is left as it is; `updated` is stamped. A note
 is an input for whoever works on the task next — a decision taken, a fact learned, a link —
@@ -749,7 +1616,9 @@ or a duration back from now (`30d`, `2w`). Without a value it uses
 resolved parent goes with the parent; one under an open parent is a root of its own. Each
 root is archived as the single form would be, under the lock and with the same refusals: a
 root that open tasks reference is skipped and listed with them, never forced, so `--force`
-is refused here. The result names what was archived and what was skipped; `validate`
+is refused here. Inside the lock a root is judged once more, by its `updated` stamp and by
+`config.yml` as they are then: one resolved anew, or no longer old enough for a threshold
+changed while the command waited, is left where it is. The result names what was archived and what was skipped; `validate`
 reports the roots that are due once the threshold is configured.
 
 ### `tasks restore`
@@ -778,7 +1647,7 @@ output names the archived tasks removed and, when a live task sits at the path
 ### `tasks delete`
 
 ```sh
-tasks delete <task> [--force] [--json]
+tasks delete <task> [--keep-children] [--force] [--json]
 ```
 
 Remove a live task without archiving it, only when it was never worked: its log records
@@ -786,6 +1655,19 @@ nothing but its creation, it has no `state.md`, nothing lies beneath it, and no 
 references it. Everything else is archived instead; the refusal (`history`,
 `present-state`, `descendants`, `dependents`) says so. `--force` overrides authorization
 only, never the conditions.
+
+**`--keep-children`** lifts one condition, that nothing lies beneath: it removes the task
+alone — its `task.md` and `log.md`, and a `design.md` or `plan.md` if it had one — and
+leaves the directory, which is a group again, with every task and group in it untouched;
+any other file in the directory stays where it is. The tasks that were its children are
+the children of its own parent again. This is the way back from `tasks new` typed with a
+group's path. With nothing beneath, it removes the same files and nothing else: the
+directory goes when nothing is left in it, as without the flag, and a file the convention
+does not name keeps it, a group with no task in it.
+
+A refusal never sends you to `cancel` blind. Where tasks lie beneath, it names
+`--keep-children` first, and wherever it names `tasks cancel` it lists the tasks that
+cascade would cancel.
 
 ## Sessions
 
@@ -857,7 +1739,7 @@ exists, every write regenerates it, so this is needed once, or after a hand edit
 ### `tasks migrate`
 
 ```sh
-tasks migrate [<alias>] [--map <OLD=NEW>…] [--map-phase <OLD=NEW>…] [--json]
+tasks migrate [<alias>] [--dry-run] [--map <OLD=NEW>…] [--map-phase <OLD=NEW>…] [--json]
 ```
 
 | Argument / option       | Effect                                                                                  |
@@ -865,6 +1747,7 @@ tasks migrate [<alias>] [--map <OLD=NEW>…] [--map-phase <OLD=NEW>…] [--json]
 | `<alias>`               | Migrate the v1 tree of a project this v2 tree lists, instead of this tree.              |
 | `--map <OLD=NEW>`       | The v2 status of a v1 status: needed for a status outside the v1 roles; may also override a role's. Repeatable. |
 | `--map-phase <OLD=NEW>` | The v2 directory name of a v1 phase: needed when its name has a `.` or `_`; may also rename a valid one. Repeatable. |
+| `--dry-run`             | Take the tree's lock as the real run does, check everything inside it and report what the migration would do, writing nothing into the tree: the lock is released, and a `.locks/` it had to create is removed. A refusal is the same refusal, a busy lock's (`locked`) included. A session's heartbeat goes where it goes for any command; a v1 tree, which no other command opens, gets none. |
 
 The one-time upgrade of a v1 tree, and the only command that opens a v1 tree (`skill install`
 and `hooks install` write beside one without reading it). Under the
@@ -883,6 +1766,12 @@ in trees it can read but not write are reported. The output names the consequenc
 person must know about: `IN_PROGRESS` tasks whose claims now have no session, `PAUSED`
 tasks without a `state.md`, references kept as written, an edited `README.md` kept, an
 `active_phase` that named no phase directory and became no scope.
+
+`--dry-run` prints the same report about what would happen — `Dry run: migrating … would move
+3 tasks; the tree was left untouched`, `2 to rewrite` — and `dry_run: true` in the JSON. From a v2
+tracker migrating a listed project, the references the tracker and its other projects hold into
+it are previewed too; from the v1 tree itself they are not, since nothing can open that tree
+yet, and the last `!` line says so.
 
 ```txt
 ✓ Migrated /Users/you/acme-api/.tasks to .tasks v2: 3 tasks

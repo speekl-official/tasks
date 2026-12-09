@@ -1,12 +1,18 @@
 import { Command } from "commander";
 
 import { openContext } from "../context.js";
-import { addressTree, derivedTaskJson } from "../core/archive.js";
+import {
+  acceptedId,
+  acceptedTask,
+  addressTree,
+  derivedTaskJson,
+} from "../core/archive.js";
 import { withMutation } from "../core/mutate.js";
 import { appendNote, assertNoteText, noteItem } from "../core/notes.js";
-import { resolveTaskArg, writeTask } from "../core/tree.js";
+import { writeTask } from "../core/tree.js";
 import { appendLogEntry, logEntryFor } from "../core/workspace.js";
-import { emitJson, ui, writeOut } from "../output.js";
+import { emitTaskJson, ui, writeOut } from "../output.js";
+import { FIELDS_FLAG, FIELDS_HELP } from "./options.js";
 
 interface NoteOptions {
   json?: boolean;
@@ -30,6 +36,7 @@ export function noteCommand(): Command {
     )
     .argument("<text...>", "the note; several words are joined with spaces")
     .option("--json", "emit machine-readable JSON")
+    .option(FIELDS_FLAG, FIELDS_HELP)
     .action(
       async (
         taskArg: string,
@@ -41,9 +48,10 @@ export function noteCommand(): Command {
         const context = await openContext(command);
         const text = noteText(words);
         const { load, path } = await addressTree(context, taskArg);
+        const id = acceptedId(context, load, path);
 
         const outcome = await withMutation(context, load, async (fresh) => {
-          const task = resolveTaskArg(fresh.tree, path);
+          const task = acceptedTask(context, fresh.load, id);
           const item = noteItem(
             fresh.now.slice(0, 10),
             context.identity.actor,
@@ -67,7 +75,7 @@ export function noteCommand(): Command {
 
         const json = await derivedTaskJson(context, load, outcome.id);
         if (context.json) {
-          emitJson(json);
+          emitTaskJson(context, json);
           return;
         }
         const first = text.trim().split(/\r?\n/)[0]!;

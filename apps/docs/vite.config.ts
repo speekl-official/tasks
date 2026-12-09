@@ -5,6 +5,18 @@ import tailwindcss from "@tailwindcss/vite";
 import { fumadocsMdx } from "fumadocs-mdx/vite";
 import { nitro } from "nitro/vite";
 
+// Lets the first href to each page through. A page is the path without its
+// query, its fragment and a trailing slash: what the crawler names the file by.
+function oncePerPage() {
+  const pages = new Set<string>();
+  return ({ path }: { path: string }) => {
+    const page = path.split(/[?#]/)[0].replace(/\/+$/, "") || "/";
+    if (pages.has(page)) return false;
+    pages.add(page);
+    return true;
+  };
+}
+
 export default defineConfig({
   server: {
     port: 3000,
@@ -13,6 +25,15 @@ export default defineConfig({
     fumadocsMdx(),
     tailwindcss(),
     tanstackStart({
+      // The crawler queues every distinct href it finds but names the output
+      // file after the path alone, so `/x`, `/x/` and `/x#a` were each
+      // fetched, concurrently, and written to one `x/index.html`. The preview
+      // server it fetches from answers from `.output/public` before rendering:
+      // a later fetch could stream that file while another rewrote it, and the
+      // cut copy was written back as the page.
+      prerender: {
+        filter: oncePerPage(),
+      },
       spa: {
         enabled: true,
         // The shell is rendered from `maskPath`, which defaults to "/" — and

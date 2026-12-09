@@ -3,13 +3,15 @@ import { z } from "zod";
 
 import { TaskError } from "../errors.js";
 import { isIsoTimestamp } from "./time.js";
-import type { ExtraKeys, Frontmatter } from "./types.js";
+import type { ExtraKeys, Frontmatter, Wait } from "./types.js";
 import {
   ACTOR_PATTERN,
   DEFAULT_PRIORITY,
   FRONTMATTER_KEYS,
   PRIORITIES,
+  SEGMENT_PATTERN,
   STATUSES,
+  WAITS_KEY,
 } from "./types.js";
 
 /* ------------------------------------------------------------------------ */
@@ -33,6 +35,17 @@ export interface ParsedTaskFile {
 export type TaskFileParse =
   | ({ ok: true } & ParsedTaskFile)
   | { ok: false; message: string; issues: ManifestIssue[] };
+
+/** How the tree that holds a manifest reads it. */
+export interface ParseOptions {
+  /**
+   * The tree declares `events:`, so `waits` is the eleventh field: read into
+   * `frontmatter.waits` (`null` when the task has none) and checked like the
+   * ten, a value that is not a wait making the manifest malformed. Without
+   * it the name is one of the project's own and stays among `extra`.
+   */
+  waits?: boolean;
+}
 
 /**
  * A manifest that cannot be read as one. Deliberately not a `TaskError`: a
@@ -169,6 +182,27 @@ const frontmatterSchema = z.object({
   updated: timestamp,
 });
 
+const WAITS_EXAMPLE = `{for: landing, by: alice, since: "${ISO_EXAMPLE}"}`;
+
+const waitsSchema = z
+  .object(
+    {
+      for: stringMatching(
+        `the name of an event, matching ${SEGMENT_PATTERN.source}`,
+        (value) => SEGMENT_PATTERN.test(value),
+      ),
+      by: stringMatching(
+        `an identity matching ${ACTOR_PATTERN.source}`,
+        (value) => ACTOR_PATTERN.test(value),
+      )
+        .nullable()
+        .optional(),
+      since: timestamp,
+    },
+    expecting(`a mapping such as ${WAITS_EXAMPLE}`),
+  )
+  .strict("carries a key other than for, by and since");
+
 const KNOWN_KEYS: ReadonlySet<string> = new Set(FRONTMATTER_KEYS);
 
 function issuePath(path: (string | number)[]): string {
@@ -247,13 +281,44 @@ function conflictedFailure(source: string): TaskFileParse | null {
   ]);
 }
 
-export function safeParseTaskFile(source: string): TaskFileParse {
-  const result = parseSource(source);
+export function safeParseTaskFile(
+  source: string,
+  options: ParseOptions = {},
+): TaskFileParse {
+  const result = parseSource(source, options);
   if (result.ok) return result;
   return conflictedFailure(source) ?? result;
 }
 
-function parseSource(source: string): TaskFileParse {
+/**
+ * `waits` as a field: `null` when the key is absent, the wait when the value
+ * reads as one, and the issues when it does not. A key that is present holds
+ * a wait: `waits:` with nothing, like a string or a list, is no wait.
+ */
+function readWaits(
+  value: unknown,
+): { ok: true; waits: Wait | null } | { ok: false; issues: ManifestIssue[] } {
+  if (value === undefined) return { ok: true, waits: null };
+  const checked = waitsSchema.safeParse(value);
+  if (!checked.success) {
+    return {
+      ok: false,
+      issues: checked.error.issues.map((issue) =>
+        toIssue({ ...issue, path: [WAITS_KEY, ...issue.path] }),
+      ),
+    };
+  }
+  return {
+    ok: true,
+    waits: {
+      for: checked.data.for,
+      by: checked.data.by ?? null,
+      since: checked.data.since,
+    },
+  };
+}
+
+function parseSource(source: string, options: ParseOptions): TaskFileParse {
   const split = splitFrontmatter(source);
   if ("error" in split) return failure([{ field: null, message: split.error }]);
 
@@ -286,18 +351,27 @@ function parseSource(source: string): TaskFileParse {
     created: fields.created,
     updated: fields.updated,
   };
+  const waiting = options.waits === true;
+  if (waiting) {
+    const read = readWaits(data[WAITS_KEY]);
+    if (!read.ok) return failure(read.issues);
+    frontmatter.waits = read.waits;
+  }
   // Read order is the order js-yaml inserted the keys, except that a
   // JavaScript object lists integer-like keys first; such keys are rare
   // enough in frontmatter that their position is not worth a parser of our own.
   const extra: ExtraKeys = Object.entries(data).filter(
-    ([key]) => !KNOWN_KEYS.has(key),
+    ([key]) => !KNOWN_KEYS.has(key) && !(waiting && key === WAITS_KEY),
   );
 
   return { ok: true, frontmatter, extra, body: normalizeBody(split.body) };
 }
 
-export function parseTaskFile(source: string): ParsedTaskFile {
-  const result = safeParseTaskFile(source);
+export function parseTaskFile(
+  source: string,
+  options: ParseOptions = {},
+): ParsedTaskFile {
+  const result = safeParseTaskFile(source, options);
   if (!result.ok) throw new MalformedManifestError(result.issues);
   return result;
 }
@@ -357,6 +431,23 @@ function quotedTimestamp(value: string | null): string {
 }
 
 /**
+ * A project's own value as a line of human output: the YAML the file holds
+ * it as, collections in flow style, so what a person reads under `show` or
+ * `resume` is what `task.md` says.
+ */
+export function customFieldText(value: unknown): string {
+  return yaml
+    .dump(value, {
+      schema: yaml.DEFAULT_SCHEMA,
+      flowLevel: 0,
+      lineWidth: -1,
+      noRefs: true,
+      quotingType: '"',
+    })
+    .replace(/\n$/, "");
+}
+
+/**
  * Re-emit an unknown key's value unchanged. Collections nested in it stay on
  * one line in flow style, like the defined lists; the default schema quotes
  * any string another YAML reader could take for something else.
@@ -376,6 +467,18 @@ function dumpExtra(key: string, value: unknown): string {
     .replace(/\n$/, "");
 }
 
+/**
+ * The wait on one line in flow style, as the other collections are written:
+ * `waits: {for: landing, by: alice, since: "…"}`, without `by` when the wait
+ * names nobody.
+ */
+function waitsLine(wait: Wait): string {
+  const parts = [`for: ${yamlScalar(wait.for)}`];
+  if (wait.by !== null) parts.push(`by: ${yamlScalar(wait.by)}`);
+  parts.push(`since: ${doubleQuoted(wait.since)}`);
+  return `${WAITS_KEY}: {${parts.join(", ")}}`;
+}
+
 /** The frontmatter block between the delimiters, without a final newline. */
 export function serializeFrontmatter(
   frontmatter: Frontmatter,
@@ -393,10 +496,14 @@ export function serializeFrontmatter(
     `created: ${quotedTimestamp(frontmatter.created)}`,
     `updated: ${quotedTimestamp(frontmatter.updated)}`,
   ];
+  // Where the tree defines the field: written only when set, after the ten.
+  const waiting = frontmatter.waits !== undefined;
+  if (frontmatter.waits) lines.push(waitsLine(frontmatter.waits));
   for (const [key, value] of extra) {
     // An extra key can never shadow a defined field, and an absent value has
     // no YAML spelling.
     if (KNOWN_KEYS.has(key) || value === undefined) continue;
+    if (waiting && key === WAITS_KEY) continue;
     lines.push(dumpExtra(key, value));
   }
   return lines.join("\n");
@@ -421,6 +528,17 @@ export function renderTaskFile(
     );
   }
 
+  if (frontmatter.waits) {
+    const waits = waitsSchema.safeParse(frontmatter.waits);
+    if (!waits.success) {
+      throw TaskError.internal(
+        `Refusing to write an invalid manifest: ${waits.error.issues
+          .map((issue) => toIssue({ ...issue, path: [WAITS_KEY] }).message)
+          .join("; ")}.`,
+      );
+    }
+  }
+
   const block = serializeFrontmatter(frontmatter, extra);
   const normalized = normalizeBody(body);
   const text =
@@ -428,7 +546,10 @@ export function renderTaskFile(
       ? `---\n${block}\n---\n\n${normalized}\n`
       : `---\n${block}\n---\n`;
 
-  const back = safeParseTaskFile(text);
+  // Read back as the tree reads it: with the field where it is defined.
+  const back = safeParseTaskFile(text, {
+    waits: frontmatter.waits !== undefined,
+  });
   if (
     !back.ok ||
     serializeFrontmatter(back.frontmatter, back.extra) !== block ||

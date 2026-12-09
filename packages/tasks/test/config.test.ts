@@ -60,7 +60,10 @@ describe("parsing a v2 config.yml", () => {
       sessionTimeoutMinutes: 30,
       archiveResolvedAfterDays: null,
       actors: {},
+      owners: [],
       docs: {},
+      events: null,
+      customFields: [],
       projects: {},
     });
   });
@@ -122,10 +125,49 @@ actors:
     ).toContain("must carry a one-line description or nothing");
   });
 
+  it("judges each name by its own key, whatever else the file holds", () => {
+    // None of these lets `007` through as `7`: two keys of another mapping
+    // that read alike as text, a quoted key of the same spelling beside it,
+    // a flow mapping, an explicit key, a tag on the key itself.
+    const sources = [
+      'docs:\n  010: one\n  "010": two\nactors:\n  007: someone\n',
+      'actors:\n  "007": quoted\n  007: plain\n',
+      'actors:\n  007: plain\n  "007": quoted\n',
+      "actors: { alice: maintainer, 007: someone }\n",
+      "actors:\n  ? 007\n  : someone\n",
+      "actors:\n  alice: maintainer\n  !!int 007: someone\n",
+      '"actors":\n  007: someone\n',
+    ];
+    for (const source of sources) {
+      expect(
+        usage(() => v2(`version: 2\n${source}`)).message,
+        source,
+      ).toContain(
+        'actor "007" is read by YAML as a number, a boolean or null, not as a name; quote it ("007")',
+      );
+    }
+    // A name YAML leaves in its spelling is the name that was typed.
+    expect(
+      Object.keys(
+        v2(
+          'version: 2\ndocs:\n  010: one\n  "010": two\nactors:\n  7: a\n  true: b\n  !!str 007: c\n  !!int 12: d\n',
+        ).actors,
+      ),
+    ).toEqual(["7", "12", "true", "007"]);
+  });
+
   it("refuses a name YAML would read as something else, and takes it quoted", () => {
     for (const raw of ["007", "True", "1.50", "1e3"]) {
       expect(
         usage(() => v2(`version: 2\nactors:\n  ${raw}: someone\n`)).message,
+      ).toContain(`actor "${raw}" is read by YAML as`);
+      // A tag of the file's own elsewhere does not hide how the name is written.
+      expect(
+        usage(() =>
+          v2(
+            `version: 2\nsession_timeout_minutes: !!int 30\nactors:\n  ${raw}: someone\n`,
+          ),
+        ).message,
       ).toContain(`actor "${raw}" is read by YAML as`);
     }
     const config = v2('version: 2\nactors:\n  "007": someone\n  "true":\n');
@@ -164,18 +206,20 @@ scope: auth-rework/tokens
 session_timeout_minutes: 45
 docs:
   engineering: docs/engineering
+custom_fields: [review_ticket, estimate_days]
 projects:
   backend: ../backend
-  cli: ../arkveil-cli
+  cli: ../cli
 `);
     expect(config.scope).toBe("auth-rework/tokens");
     expect(config.sessionTimeoutMinutes).toBe(45);
+    expect(config.customFields).toEqual(["review_ticket", "estimate_days"]);
     expect(Object.entries(config.docs)).toEqual([
       ["engineering", "docs/engineering"],
     ]);
     expect(Object.entries(config.projects)).toEqual([
       ["backend", "../backend"],
-      ["cli", "../arkveil-cli"],
+      ["cli", "../cli"],
     ]);
   });
 
@@ -231,6 +275,68 @@ docs:
     expect(err.message).toContain('unknown key "statuses"');
     expect(err.message).toContain(FILE);
     expect(err.details).toEqual({ file: FILE, key: "statuses" });
+  });
+
+  it("reads owners as people of the tree, and refuses anyone else", () => {
+    const roster =
+      "actors:\n  alice:\n  bob: reviews\n  agent:\n  codex: { type: agent }\n";
+    expect(v2(`version: 2\n${roster}owners: [bob, alice]\n`).owners).toEqual([
+      "bob",
+      "alice",
+    ]);
+    // Without a roster any person's name will do; absent or empty names none.
+    expect(v2("version: 2\nowners: [carol.d@example.com]\n").owners).toEqual([
+      "carol.d@example.com",
+    ]);
+    expect(v2("version: 2\nowners:\n").owners).toEqual([]);
+    expect(v2("version: 2\nowners: []\n").owners).toEqual([]);
+    expect(v2(`version: 2\n${roster}`).owners).toEqual([]);
+
+    for (const [source, message] of [
+      ["version: 2\nowners: alice\n", "owners must be a list of actors"],
+      ["version: 2\nowners: [007]\n", "is read by YAML as a number"],
+      ["version: 2\nowners: [two words]\n", 'owner "two words" must match'],
+      ["version: 2\nowners: [alice, alice]\n", 'lists "alice" twice'],
+      // An owner is one of the tree's actors when it lists any.
+      [
+        `version: 2\n${roster}owners: [carol]\n`,
+        'owner "carol" is not listed under actors: (alice, bob, agent, codex)',
+      ],
+      // Never an agent: by the conventional name, or by its declared type.
+      ["version: 2\nowners: [agent]\n", 'owner "agent" is an agent'],
+      [`version: 2\n${roster}owners: [agent]\n`, 'owner "agent" is an agent'],
+      [`version: 2\n${roster}owners: [codex]\n`, 'owner "codex" is an agent'],
+      // The name is the agent's whatever the roster says of it.
+      [
+        "version: 2\nactors:\n  agent: { type: person }\nowners: [agent]\n",
+        "the name is the coding agent's by convention, whatever type the roster gives it",
+      ],
+    ] as const) {
+      const err = usage(() => v2(source));
+      expect(err.message, source).toContain(message);
+      expect(err.details, source).toMatchObject({ file: FILE, key: "owners" });
+    }
+  });
+
+  it("reads custom_fields as the project's own keys, and refuses what is not one", () => {
+    expect(
+      v2("version: 2\ncustom_fields: [review_ticket, estimate-days]\n")
+        .customFields,
+    ).toEqual(["review_ticket", "estimate-days"]);
+    expect(v2("version: 2\ncustom_fields:\n").customFields).toEqual([]);
+    for (const [source, words] of [
+      ["version: 2\ncustom_fields: review_ticket\n", "must be a list"],
+      ["version: 2\ncustom_fields: [007]\n", "is not a key name"],
+      [
+        "version: 2\ncustom_fields: [status]\n",
+        "a field the convention defines",
+      ],
+      ["version: 2\ncustom_fields: [a, a]\n", "twice"],
+    ] as const) {
+      const err = usage(() => parseConfigText(source, FILE));
+      expect(err.message).toContain(words);
+      expect(err.details).toMatchObject({ file: FILE, key: "custom_fields" });
+    }
   });
 
   it("points a v1 key at its v2 replacement", () => {
@@ -453,7 +559,25 @@ projects:
 `);
   });
 
-  it("writes the actors, then the docs, then the projects, a bare name without a value", () => {
+  it("writes the owners after the actors, and nothing when the tree names none", () => {
+    const config = defaultConfig();
+    config.actors.alice = { type: "person", description: null };
+    config.actors.agent = { type: "agent", description: null };
+    expect(renderConfig(config)).not.toContain("owners");
+    config.owners.push("alice");
+    config.docs.engineering = "docs/engineering";
+    expect(renderConfig(config)).toBe(`version: 2
+actors:
+  alice:
+  agent:
+owners: [alice]
+docs:
+  engineering: docs/engineering
+`);
+    expect(v2(renderConfig(config))).toEqual(config);
+  });
+
+  it("writes the actors, the docs, the custom fields, then the projects, a bare name without a value", () => {
     const config = defaultConfig();
     config.actors.alice = {
       type: "person",
@@ -472,6 +596,7 @@ projects:
     config.actors.bot = { type: "agent", description: null };
     config.docs.engineering = "docs/engineering";
     config.docs.api = "../api docs";
+    config.customFields.push("review_ticket", "estimate-days");
     config.projects.backend = "../backend";
     expect(renderConfig(config)).toBe(`version: 2
 actors:
@@ -486,6 +611,7 @@ actors:
 docs:
   engineering: docs/engineering
   api: "../api docs"
+custom_fields: [review_ticket, estimate-days]
 projects:
   backend: ../backend
 `);

@@ -12,6 +12,7 @@ import type {
   Liveness,
   LogEntryJson,
   Status,
+  Wait,
   WorkspaceFilename,
 } from "./types.js";
 import {
@@ -494,16 +495,44 @@ export function handoffLine(actor: string, options?: LineOptions): string {
   return `handoff ${actor}: IN_PROGRESS ${ARROW} PAUSED${forcedMark(options)}`;
 }
 
+/** A wait as a log line names it: `landing (alice)`, or `landing`. */
+function waitText(wait: Wait): string {
+  return wait.by === null ? wait.for : `${wait.for} (${wait.by})`;
+}
+
 /**
  * `pause: IN_PROGRESS → PAUSED`, or `pause tom: IN_PROGRESS → PAUSED` when the
- * pause kept the task for `keptFor`, in the form of a handoff to oneself.
+ * pause kept the task for `keptFor`, in the form of a handoff to oneself;
+ * `pause until landing (alice): IN_PROGRESS → PAUSED` when it set a wait:
+ * one entry for pause plus wait, as `handoff` is one for pause plus assign.
  */
 export function pauseLine(
   keptFor: string | null,
   options?: LineOptions,
+  until: Wait | null = null,
 ): string {
   const who = keptFor === null ? "" : ` ${keptFor}`;
-  return `pause${who}: IN_PROGRESS ${ARROW} PAUSED${forcedMark(options)}`;
+  const wait = until === null ? "" : ` until ${waitText(until)}`;
+  return `pause${who}${wait}: IN_PROGRESS ${ARROW} PAUSED${forcedMark(options)}`;
+}
+
+/** `wait: landing (alice)`: the event, and the actor the wait names. */
+export function waitLine(wait: Wait, options?: LineOptions): string {
+  return `wait: ${waitText(wait)}${forcedMark(options)}`;
+}
+
+/** `unwait`: the word alone; the line after it says which wait ended. */
+export function unwaitLine(options?: LineOptions): string {
+  return `unwait${forcedMark(options)}`;
+}
+
+/**
+ * What a command that ended a wait records about it, under its own first
+ * line: `waited for landing (alice) since <time>`. With the message beneath,
+ * the entry reads: waited for this, since then, over because of that.
+ */
+export function waitedLine(wait: Wait): string {
+  return `waited for ${waitText(wait)} since ${wait.since}`;
 }
 
 /** `assign: alice`, `priority: high`. */

@@ -1,6 +1,6 @@
 ---
 title: Harness hooks
-description: A paste-ready Claude Code hooks block that exports the session, injects your tasks, keeps claims live, and enforces the resume point.
+description: Four Claude Code hooks, one command each, that export the session, print your tasks, keep claims live, and enforce the resume point.
 icon: Plug
 ---
 
@@ -12,14 +12,19 @@ icon: Plug
 </Callout>
 
 The [agent protocol](/docs/guides/agent-protocol) becomes automatic when the harness
-enforces it. Four hooks are enough:
+enforces it. Four hooks are enough, and each is one command of the CLI:
 
-| Hook           | Runs                              | So that                                                                 |
-| -------------- | --------------------------------- | ----------------------------------------------------------------------- |
-| `SessionStart` | exports the session, `tasks mine` | every shell command carries the session token, and entry needs no kickoff phrase |
-| `PostToolUse`  | `tasks heartbeat`                 | liveness reflects activity                                              |
-| `Stop`         | `tasks session-check`             | a turn cannot end with a claimed task that has no `state.md`            |
-| `SessionEnd`   | `tasks session-end`               | a session that ends without `pause` hands its claims over at once       |
+| Hook           | Runs                           | So that                                                                 |
+| -------------- | ------------------------------ | ----------------------------------------------------------------------- |
+| `SessionStart` | `tasks hooks run SessionStart` | every shell command carries the session token, entry needs no kickoff phrase, and a wait whose event has happened is seen |
+| `PostToolUse`  | `tasks hooks run PostToolUse`  | liveness reflects activity                                              |
+| `Stop`         | `tasks hooks run Stop`         | a turn cannot end with a claimed task that has no `state.md`            |
+| `SessionEnd`   | `tasks hooks run SessionEnd`   | a session that ends without `pause` hands its claims over at once       |
+
+What a hook does is in the CLI, not in its line: `tasks hooks run <Event>` reads the JSON
+Claude Code hands a hook on standard input and does the event's work. So the lines below
+are the same in every release. After an upgrade of `tasks` the hooks do what the new
+version does, and nobody installs them again.
 
 ## The hooks block
 
@@ -31,19 +36,27 @@ the tasks hooks the file already has, which are otherwise kept as they are.
 ```sh
 tasks hooks install                  # the block below, for the actor agent
 tasks hooks install --actor claude   # the same block for another actor
-tasks hooks install --force          # replace tasks hooks already in the file
+tasks hooks install --force          # replace tasks hooks already in the file, for their actor
 ```
 
 When `config.yml` lists [actors](/docs/reference/configuration#actors), the hooks' name
 must be among them: pass `--actor` with a listed one, or add `agent` to the roster.
 
+Under a [standing delegation](/docs/reference/configuration#delegating-to-your-agent) to the
+actor the hooks give a session, the command also names the allow rules your own settings file
+lacks. It reads that file and never writes it; whether a rule is in effect is Claude Code's to
+say, and `/permissions` there lists those that are. With both in effect, Claude Code runs the
+agent's writes as you without a prompt or auto mode's judgment, on the conditions the reference
+gives: each such command alone in its call, and apart from the exceptions Claude Code's
+documentation lists.
+
 Or paste it yourself, merged the same way. Either way, commit the file. It needs `tasks`
-on `PATH` and [`jq`](https://jqlang.org) to read the hook input and, in the `Stop` hook, to
-turn `session-check` warnings into a message.
+on `PATH`, and nothing else.
 
 The hooks work from a secondary git worktree as they are: a `tasks` command run there
 reaches the main checkout's tree by discovery, so the heartbeat, the end-of-turn check and
-`session-end` land where the claim is, not in the worktree's committed copy of the tree.
+the end of the session land where the claim is, not in the worktree's committed copy of
+the tree.
 
 ```json title=".claude/settings.json"
 {
@@ -53,7 +66,7 @@ reaches the main checkout's tree by discovery, so the heartbeat, the end-of-turn
         "hooks": [
           {
             "type": "command",
-            "command": "sid=$(jq -r .session_id); [ -n \"$CLAUDE_ENV_FILE\" ] && printf 'export TASKS_SESSION=%s\\nexport TASKS_ACTOR=agent\\n' \"$sid\" >> \"$CLAUDE_ENV_FILE\"; mine=$(TASKS_ACTOR=agent tasks mine --json --session \"$sid\" 2>/dev/null) && printf 'Your tasks (tasks mine --json). Resume a claimed task with tasks resume <id> before taking new work; a task only assigned to you is your inbox.\\n%s\\n' \"$mine\"; exit 0"
+            "command": "TASKS_ACTOR=agent tasks hooks run SessionStart; exit 0"
           }
         ]
       }
@@ -63,7 +76,7 @@ reaches the main checkout's tree by discovery, so the heartbeat, the end-of-turn
         "hooks": [
           {
             "type": "command",
-            "command": "TASKS_ACTOR=agent tasks heartbeat --session \"$(jq -r .session_id)\" >/dev/null 2>&1; exit 0"
+            "command": "TASKS_ACTOR=agent tasks hooks run PostToolUse; exit 0"
           }
         ]
       }
@@ -73,7 +86,7 @@ reaches the main checkout's tree by discovery, so the heartbeat, the end-of-turn
         "hooks": [
           {
             "type": "command",
-            "command": "out=$(TASKS_ACTOR=agent tasks session-check --json --session \"$(jq -r .session_id)\" 2>/dev/null); code=$?; if [ \"$code\" -eq 4 ]; then printf 'A claimed task has no state.md. Write its resume point (tasks state <task>), or pause, hand off or finish it, before ending the turn:\\n%s\\n' \"$out\" >&2; exit 2; fi; [ \"$code\" -eq 0 ] && printf '%s' \"$out\" | jq -c 'select(.warnings | length > 0) | {systemMessage: ([.warnings[].message] | join(\"\\n\"))}'; exit 0"
+            "command": "TASKS_ACTOR=agent tasks hooks run Stop; [ $? -eq 4 ] && exit 2; exit 0"
           }
         ]
       }
@@ -83,7 +96,7 @@ reaches the main checkout's tree by discovery, so the heartbeat, the end-of-turn
         "hooks": [
           {
             "type": "command",
-            "command": "TASKS_ACTOR=agent tasks session-end --session \"$(jq -r .session_id)\" >/dev/null 2>&1; exit 0",
+            "command": "TASKS_ACTOR=agent tasks hooks run SessionEnd; exit 0",
             "timeout": 10
           }
         ]
@@ -96,11 +109,39 @@ reaches the main checkout's tree by discovery, so the heartbeat, the end-of-turn
 The agent's actor is `agent`. `--actor` puts another name in all four commands; when
 pasting, replace it yourself with the name the agent's log entries should carry.
 
+Each line ends in `exit 0`, and only the `Stop` line can refuse: it turns the command's
+exit `4`, a claimed task without a resume point, into the exit `2` that keeps a turn from
+ending. That guard is for a `tasks` that does not know the command yet (see below): its
+usage error must never be taken for a refusal.
+
+### Hooks an older version wrote
+
+Before `hooks run`, a hook was a long shell line that carried its whole logic and called
+`tasks mine`, `tasks heartbeat`, `tasks session-check` or `tasks session-end` itself; every
+change to it meant installing the hooks again in every repository. Those hooks keep working
+with a newer `tasks`, since the commands they call are unchanged. `tasks mine` names them
+in its `notices` (and `tasks`, `tasks validate` show the same line), so a session start
+says it by itself:
+
+```txt
+The tasks hooks in .claude/settings.json (SessionStart, Stop) were written by an older tasks. A person runs `tasks hooks install --force` once to replace them, keeping their actor; the hooks this version writes need no refreshing after an upgrade.
+```
+
+**Upgrade `tasks` on every machine before you replace the hooks.** `.claude/settings.json`
+is committed and the binary is each machine's own. A `tasks` older than `hooks run` answers
+the new lines with a usage error; nothing fails and nothing blocks, but on that machine the
+hooks do nothing until `tasks` is upgraded, and a session there runs as it does without
+hooks. The skill tells the agent to say so.
+
 ## What each hook does
 
-Claude Code puts no session id in the environment by itself. Every hook receives it as
-the `session_id` field of the JSON on its standard input, which is where each command
-reads it with `jq -r .session_id`.
+Every hook receives the session's id as the `session_id` field of the JSON on its standard
+input, which `tasks hooks run` reads. Claude Code sets the same id for its hooks and shell
+commands as `CLAUDE_CODE_SESSION_ID`, a variable of its own that `tasks` does not read: the
+CLI takes a session from `--session` or `TASKS_SESSION` alone, which is why the session start
+exports the latter. A hook never fails a session: where there is no tree, where the tree is
+one this version cannot read, or where the input names no session, it prints nothing and
+exits `0`.
 
 ### `SessionStart`
 
@@ -114,28 +155,74 @@ export TASKS_ACTOR=agent
 ```
 
 So the agent passes no `--session`: every `tasks` command it runs carries the token.
-Then it prints `tasks mine --json`, and a SessionStart hook's standard output becomes
-context the agent sees before the first prompt: the tasks claimed by this actor, with the
-instruction to resume them, and the tasks merely assigned to it as its inbox. Without a
-`.tasks/` tree it prints nothing.
+Then it prints the entry step. First a line that says what follows, as facts rather than
+orders; then the document of `tasks mine --json`, trimmed to the keys the entry decision
+reads (`id`, `title`, `yours`, `situation`, `liveness`, `effective_priority`), each
+task's `last_entry`, where a person's instruction to the agent — an `assign -m`, a `note`
+— stands until the claim displaces it, and its `waits`, so that a row whose `yours` is
+`expected` names the event it waits for. A SessionStart hook's standard output becomes
+context the agent sees before the first prompt, so the entry's `mine` is run once, by the
+hook; the rest of a task comes with `resume`. Without a `.tasks/` tree it prints nothing.
+
+After the document comes the short report of
+[`tasks events check --every 12h --brief`](/docs/reference/commands#tasks-events-check):
+which of the outside events the tree waits for have happened. One line for each wait whose
+event has happened, with the evidence, one for each check that failed, and the number of
+waits still open:
+
+```txt
+payments/refund-rounding: landing happened: merged as abc123 (#12)
+2 waits still open
+```
+
+A session start pays for what needs action and nothing else: where no task waits, and in a
+tree that declares no `events`, the report is empty, and `tasks events check` by hand gives
+the whole one. A check's last run is kept to while it is younger than twelve hours and
+covers every task waiting now, so a start, resume, clear or compaction does not run the
+project's commands again, and a check that failed or hung is not paid for a second time
+until then. The line above the output names both commands, and the age in effect, so the
+agent knows that the report was made, also when it is empty.
+
+Claude Code passes ten thousand characters of a hook's output on to the agent, and of
+anything longer only the beginning. The hook stays inside that. When the document does not
+fit as `mine --json` prints it, its rows are printed one on a line; if that is not enough,
+the last entries are cut to their beginning; then the lists beside the rows (`malformed`,
+`unavailable`, `projects`) are cut to their first entries, the longest first; and if it
+still does not fit, the rows are printed in the order of the entry step, this session's
+claims first, as far as they fit. A line for each thing cut short says how many more
+`tasks mine` lists.
+
+Two options change it, written into the line:
+
+| Option                | Effect                                                                                  |
+| --------------------- | --------------------------------------------------------------------------------------- |
+| `--no-check`          | Leave the report of `tasks events check` out: no command of the project runs at a session start. The line above the output says that the hook's configuration left the checks out, and the agent runs `tasks events check` itself before it acts on a task that waits for an outside event. |
+| `--check-every <age>` | Keep to a check's last run while it is younger than `<age>` instead of twelve hours; the line above the output names it in the largest unit that holds it whole (`60m` as `1h`). An age that does not read is a usage error, which the line's `exit 0` keeps from the harness. |
+
+<Callout type="warn" title="A check is code of the repository">
+  An event's `check` is a command `config.yml` names, and this hook runs it at session
+  start, as it runs the hooks themselves: trust it as you trust them. Beside this hook only
+  `tasks events check` executes anything from the tree. Read `.claude/settings.json` and the `events` of
+  `.tasks/config.yml` before you start a session in a repository you do not know.
+</Callout>
 
 Whether a resumed session keeps its id does not matter: the hook runs on resume too and
 exports what it is given, and a later line in the file overrides an earlier one.
 
 ### `PostToolUse`
 
-Runs `tasks heartbeat --session <id>` after every tool call, in this tree and every
-listed project, so a claim stays live while the session works. It fires only when a tool
+Leaves the session's heartbeat after every tool call, in this tree and every listed
+project, so a claim stays live while the session works. It fires only when a tool
 returns, so a ten-minute test run produces no heartbeat while it runs — which is why
 `session_timeout_minutes` must stay well above the longest tool call, and the default of
 30 is not to be lowered.
 
 ### `Stop`
 
-Runs at the end of every turn. `tasks session-check --json` exits `4` when a task claimed
-by this session has no `state.md`; the hook then exits `2`, and Claude Code hands its
-standard error — the instruction and the violations — back to the agent as the reason it
-cannot stop yet:
+Runs at the end of every turn. `tasks hooks run Stop` exits `4` when a task claimed by
+this session has no `state.md`, with the instruction and the violations on standard error;
+the line turns that into exit `2`, and Claude Code hands the text back to the agent as the
+reason it cannot stop yet:
 
 ```txt
 A claimed task has no state.md. Write its resume point (tasks state <task>), or pause, hand off or finish it, before ending the turn:
@@ -149,18 +236,17 @@ A claimed task has no state.md. Write its resume point (tasks state <task>), or 
 
 Warnings — a `state.md` older than the claim or the last log entry — are shown to the
 person as a `systemMessage`, not enforced, so a turn without progress is not forced to
-touch the file. Any other exit code of `tasks` (no tree, no `tasks` on `PATH`) lets the
-turn end. Claude Code stops honouring a Stop hook's block after eight consecutive
-continuations, which bounds a loop the agent cannot resolve.
+touch the file. Any other outcome (no tree, no `tasks` on `PATH`, a `tasks` that does not
+know the command) lets the turn end. Claude Code stops honouring a Stop hook's block after
+eight consecutive continuations, which bounds a loop the agent cannot resolve.
 
 ### `SessionEnd`
 
-Runs `tasks session-end --session <id>` when the session ends — the person quit, ran
-`/clear`, the harness exited after an error. The session's claims are orphaned at once,
-and the actor's next session takes them over with an ordinary `claim`. SessionEnd hooks
-get 1.5 seconds by default; the block gives this one a `timeout` of 10 seconds, which
-raises the budget. The session timeout then matters only for a hard kill that gives the
-hook no chance to run.
+Marks the session ended when it ends — the person quit, ran `/clear`, the harness exited
+after an error. The session's claims are orphaned at once, and the actor's next session
+takes them over with an ordinary `claim`. SessionEnd hooks get 1.5 seconds by default; the
+block gives this one a `timeout` of 10 seconds, which raises the budget. The session
+timeout then matters only for a hard kill that gives the hook no chance to run.
 
 ## The crash case
 
@@ -171,19 +257,36 @@ does when it does not, and the next session takes over from the resume point.
 
 ## Adjusting it
 
-`tasks hooks install` knows an edited hook by the `tasks` subcommand it runs, and keeps it
-unless `--force`.
+`tasks hooks install` knows a tasks hook by the command it runs — `tasks hooks run <Event>`,
+or the subcommand a hook of an older version called — and keeps one it finds unless
+`--force`.
 
 - **No global install.** Replace `tasks` with the path of a local install, for instance
   `./node_modules/.bin/tasks`. `npx @speekl/tasks` works but starts slowly, which matters
   inside the SessionEnd budget.
-- **No `jq`.** Any JSON reader works; with Node, which `tasks` needs anyway:
-  `node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).session_id'`. The `Stop`
-  hook uses `jq` a second time, to build its `systemMessage` from the warnings; without a
-  replacement there the warnings are dropped silently (the exit-4 refusal still works).
-- **The actor in hooks.** Hooks do not read `CLAUDE_ENV_FILE`, so each command sets
-  `TASKS_ACTOR` itself: `mine` answers for that actor, and the other three act on the
-  session alone.
+- **The actor in hooks.** Hooks do not read `CLAUDE_ENV_FILE`, so each line sets
+  `TASKS_ACTOR` itself: the session start answers for that actor, and the other three act
+  on the session alone.
+- **No checks at session start, or fewer.** Add `--no-check` to the SessionStart line, or
+  `--check-every 2d`.
+- **The harness's JSON form.** With `--json`, a line answers in Claude Code's JSON output
+  and exits `0`: the session start as `hookSpecificOutput.additionalContext`, a refused
+  turn's end as `decision: "block"` with its `reason`. The plain form refuses by exit code
+  instead, which nothing a shell profile prints can undo.
+- **Listed projects.** `tasks events check` reads the tree it runs in, and so does the hook: a
+  session rooted in a [tracker repository](/docs/guides/projects) sees a product task that
+  waits in `tasks list --pending`, and hears nothing of it at its start. To have the start
+  report the waits of a project this tree lists, give `SessionStart` a second hook of its
+  own, in an entry of its own, so that `tasks hooks install --force` leaves it alone:
+
+  ```sh
+  # A second SessionStart hook: the waits of the listed project in ../backend.
+  out=$(TASKS_ACTOR=agent tasks -C ../backend events check --every 12h --brief 2>/dev/null) && [ -n "$out" ] && printf 'Waits in ../backend, by tasks -C ../backend events check --every 12h --brief (ids as that tree names them):\n%s\n' "$out"; exit 0
+  ```
+
+  One hook for each project, on purpose: it runs the checks of that repository at every
+  session start of this one, and whether to trust another repository's commands as your
+  own hooks is a decision to take for each.
 - **Compaction.** A `PreCompact` hook may warn, but no hook can write the content of a
   resume point; that stays the agent's job under the freshness rule.
 - **Sibling repositories.** A session rooted in a [tracker repository](/docs/guides/projects)
@@ -196,13 +299,57 @@ unless `--force`.
 Feed a hook its input by hand from the repository root:
 
 ```sh
-echo '{"session_id":"test-1","hook_event_name":"Stop"}' \
-  | sh -c "$(jq -r '[.hooks.Stop[].hooks[].command | select(test("tasks session-check"))][0]' .claude/settings.json)"
+echo '{"session_id":"test-1","hook_event_name":"Stop"}' | TASKS_ACTOR=agent tasks hooks run Stop
 echo "exit $?"
 ```
 
-The `select` picks the tasks hook wherever it sits in `Stop`: `tasks hooks install` appends it
-after the entries already there.
-
 Exit `0` means no task claimed by session `test-1` lacks a resume point; claim one with
-`--session test-1` and the same command exits `2` with the violation on stderr.
+`--session test-1` and the same command exits `4` with the violation on stderr, which the
+installed line turns into `2`.
+
+## Other agents
+
+The convention, the CLI and the [agent protocol](/docs/guides/agent-protocol) are the same for
+every agent. What `tasks` sets up, it sets up for Claude Code: `tasks hooks install` writes
+Claude Code's settings, and `tasks init` puts the skill where Claude Code looks for skills.
+With another agent, set up by hand what the skill and the hooks do:
+
+- **The protocol.** The skill is in `.claude/skills/tasks/`, and an agent that loads skills
+  from another directory gets it through a link from there. Codex loads a repository's skills
+  from `.agents/skills/`: after
+  `mkdir -p .agents/skills && ln -s ../../.claude/skills/tasks .agents/skills/tasks`, run at the
+  repository's root, the skill is in the list Codex gives its model
+  (`codex debug prompt-input` prints what the model is given). For an agent without skills, or
+  instead of the link, point its own instructions file (`AGENTS.md` for many agents) at the
+  [agent protocol](/docs/guides/agent-protocol), or at `.claude/skills/tasks/SKILL.md`, which
+  says the same apart from what it says of Claude Code. The `.tasks/README.md` that
+  `tasks init` writes points there too.
+- **Its name.** Set `TASKS_ACTOR` in the agent's environment: `agent`, or a name of its own
+  such as `codex`, listed as `codex: { type: agent }` where the tree lists
+  [actors](/docs/reference/configuration#actors). Without it the agent acts under the person's
+  name, and the log cannot tell the two apart.
+- **A session.** One token for each session, passed with `--session` on every command or
+  exported as `TASKS_SESSION` for that session alone: a token fixed in a configuration file
+  would make every session one.
+- **What the hooks did.** Run `tasks mine` at the start; a `tasks` command at least every
+  `session_timeout_minutes` while a claim is held (`tasks heartbeat` does nothing else); and a
+  `state.md` before every turn ends (`tasks session-check` says whether one is missing). The
+  way out is the protocol's own, with hooks or without: `pause`, `handoff` or `done` before the
+  session ends. `tasks session-end` is not a fourth: it leaves the task `IN_PROGRESS` and its
+  claim orphaned at once. It is what a harness runs when a session closes with a claim still
+  held, so that the actor's next session takes the task over without waiting for the timeout.
+  A harness with events of its own can run these commands from them.
+- **Hooks of another harness.** `tasks hooks run <Event>` takes one thing from a hook's input:
+  the session, as the `session_id` field of a JSON object on standard input. A harness that
+  hands its hooks that field can run the command from them. Two things about it stay Claude
+  Code's. Its answers have Claude Code's form: an exit code, which the installed line turns
+  into `2` to keep a turn from ending, or with `--json` a `decision: "block"` for that turn and
+  `hookSpecificOutput.additionalContext` for a session start. And a session start hands later
+  commands the name and the token through `CLAUDE_ENV_FILE`: under another harness the agent's
+  commands get both as above, and the token has to be the one the hooks are handed, since each
+  hook acts on the session its input names. `tasks hooks install` writes Claude Code's
+  settings and no other harness's.
+- **A standing delegation.** The grant and the protocol's rules are the same. The
+  [allow rules](/docs/reference/configuration#delegating-to-your-agent), and what
+  `tasks hooks install` says of them, are Claude Code's: whether another agent asks before it
+  runs `tasks --as <person> …` depends on its own approval settings.

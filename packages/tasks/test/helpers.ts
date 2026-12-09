@@ -69,14 +69,45 @@ export interface Sandbox {
 }
 
 /**
+ * None of the machine's git configuration or Claude Code settings: `hooks
+ * install` reads a person's standing delegation from the one and their
+ * allow rules from the other. Every in-process call gets it through
+ * `DEFAULT_ENV`; a child process that can run the CLI gets it spread over
+ * `process.env`, before the test's own variables, which win.
+ */
+export const ISOLATED_CONFIG_ENV: Readonly<Record<string, string>> = {
+  GIT_CONFIG_GLOBAL: os.devNull,
+  GIT_CONFIG_NOSYSTEM: "1",
+  CLAUDE_CONFIG_DIR: path.join(os.tmpdir(), "tasks-tests-no-claude-config"),
+};
+
+/**
  * What every call sees unless the test overrides it: a fixed actor, so no
- * test depends on the machine's git identity, and no session leaking in
- * from the environment the suite runs in.
+ * test depends on the machine's git identity, no session leaking in from
+ * the environment the suite runs in, and none of the machine's
+ * configuration.
  */
 const DEFAULT_ENV: Record<string, string | undefined> = {
   [ACTOR_ENV]: FIXTURE_ACTOR,
   [SESSION_ENV]: undefined,
+  ...ISOLATED_CONFIG_ENV,
 };
+
+/**
+ * For a test that calls the CLI's internals itself (`openContext`,
+ * `withMutation`) instead of going through a sandbox's runner: the same
+ * environment the runner gives, stubbed on the process, so that the actor,
+ * a session the harness exported and the machine's configuration never
+ * reach the test. Pair it with `vi.unstubAllEnvs()` after each test.
+ */
+export function pinProcessEnv(): void {
+  vi.stubEnv(ACTOR_ENV, FIXTURE_ACTOR);
+  // An empty variable reads as unset, as a shell's `VAR=` does.
+  vi.stubEnv(SESSION_ENV, "");
+  for (const [key, value] of Object.entries(ISOLATED_CONFIG_ENV)) {
+    vi.stubEnv(key, value);
+  }
+}
 
 function applyEnv(
   env: Record<string, string | undefined>,
@@ -215,6 +246,74 @@ export async function makeSandbox(): Promise<Sandbox> {
   };
 
   return sandbox;
+}
+
+/** What a stream reports about itself while `asTerminal` runs. */
+export interface TerminalSpec {
+  /** stdout is a terminal, this many columns wide when a number is given. */
+  stdout?: boolean | number;
+  /** stderr is a terminal. */
+  stderr?: boolean;
+}
+
+/**
+ * The environment a colour test starts from: nothing that forces colour on or
+ * off, whatever the suite itself runs under (`CI` turns colour on).
+ */
+export const PLAIN_TERMINAL_ENV: Record<string, string | undefined> = {
+  CI: undefined,
+  FORCE_COLOR: undefined,
+  NO_COLOR: undefined,
+  TERM: "xterm-256color",
+};
+
+function setTerminal(
+  stream: NodeJS.WriteStream,
+  value: boolean | number | undefined,
+): () => void {
+  const saved = {
+    isTTY: Object.getOwnPropertyDescriptor(stream, "isTTY"),
+    columns: Object.getOwnPropertyDescriptor(stream, "columns"),
+  };
+  const define = (key: "isTTY" | "columns", to: unknown) =>
+    Object.defineProperty(stream, key, {
+      value: to,
+      configurable: true,
+      writable: true,
+    });
+  define("isTTY", value !== undefined && value !== false);
+  define("columns", typeof value === "number" ? value : undefined);
+  return () => {
+    for (const key of ["isTTY", "columns"] as const) {
+      const descriptor = saved[key];
+      if (descriptor === undefined) {
+        delete (stream as unknown as Record<string, unknown>)[key];
+      } else {
+        Object.defineProperty(stream, key, descriptor);
+      }
+    }
+  };
+}
+
+/**
+ * Run `fn` while stdout and stderr report themselves as `spec` says: a
+ * terminal or not, each on its own, and how wide stdout is. The in-process
+ * runner captures what is written; what a stream says of itself is all a
+ * command can ask it.
+ */
+export async function asTerminal<T>(
+  spec: TerminalSpec,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const restore = [
+    setTerminal(process.stdout, spec.stdout),
+    setTerminal(process.stderr, spec.stderr),
+  ];
+  try {
+    return await fn();
+  } finally {
+    for (const undo of restore) undo();
+  }
 }
 
 /** A sandbox whose project already holds the tree `spec` describes. */

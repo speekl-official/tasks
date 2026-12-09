@@ -20,15 +20,41 @@ export function isTaskPath(value: string): boolean {
   return value.length > 0 && value.split("/").every(isSegment);
 }
 
+/**
+ * The rule for a path, in words and as the pattern: what an error says
+ * beside the value it refuses.
+ */
+export const PATH_RULE = `a path is one or more names joined by "/", each of lower-case letters, digits and hyphens and starting with a letter or a digit (${SEGMENT_PATTERN.source})`;
+
 /** Throws a usage error naming `label` when `value` is not a task path. */
 export function assertTaskPath(value: string, label = "path"): string {
   if (!isTaskPath(value)) {
-    throw TaskError.usage(
-      `Invalid ${label} "${value}": expected segments matching ${SEGMENT_PATTERN.source} joined by "/".`,
-      { [label]: value },
-    );
+    throw TaskError.usage(`Invalid ${label} "${value}": ${PATH_RULE}.`, {
+      [label]: value,
+    });
   }
   return value;
+}
+
+/**
+ * A name for a path made from free text, a title mostly: lower-case words
+ * joined by hyphens, cut at a word once it is long enough to read. `null`
+ * when the text leaves nothing a path may hold (a title in another script).
+ * A proposal for a person to accept or change, never a name given for them.
+ */
+export function slugOf(text: string, limit = 30): string | null {
+  const words = text
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((word) => word !== "");
+  let slug = "";
+  for (const word of words) {
+    const next = slug === "" ? word : `${slug}-${word}`;
+    if (slug !== "" && next.length > limit) break;
+    slug = next;
+  }
+  slug = slug.slice(0, limit).replace(/-+$/, "");
+  return isSegment(slug) ? slug : null;
 }
 
 export function segmentsOf(id: string): string[] {
@@ -83,6 +109,45 @@ export function compareIds(a: string, b: string): number {
     if (x !== y) return x < y ? -1 : 1;
   }
   return left.length - right.length;
+}
+
+/** How a listing names a task (`--ids`): by its id in full, or by its shortest name. */
+export const ID_FORMS = ["full", "short"] as const;
+
+export type IdForm = (typeof ID_FORMS)[number];
+
+/**
+ * For each id, the shortest name the command line accepts for it: as few of
+ * its last names as resolve to it alone, and the id itself when none shorter
+ * does. A run of last names resolves to a task when no other id ends with it
+ * and none is named exactly so, which is the rule of `resolveSuffix`; `ids`
+ * is therefore every id that rule is judged against, shown or not.
+ */
+export function shortestNames(ids: Iterable<string>): Map<string, string> {
+  const all = [...ids];
+  // How many ids end with each run of last names, an id counting for itself.
+  const holders = new Map<string, number>();
+  for (const id of all) {
+    const segments = segmentsOf(id);
+    for (let from = 0; from < segments.length; from += 1) {
+      const suffix = segments.slice(from).join("/");
+      holders.set(suffix, (holders.get(suffix) ?? 0) + 1);
+    }
+  }
+  const out = new Map<string, string>();
+  for (const id of all) {
+    const segments = segmentsOf(id);
+    let name = id;
+    for (let from = segments.length - 1; from > 0; from -= 1) {
+      const suffix = segments.slice(from).join("/");
+      if (holders.get(suffix) === 1) {
+        name = suffix;
+        break;
+      }
+    }
+    out.set(id, name);
+  }
+  return out;
 }
 
 /** The native path of `id` under `baseDir` (`.tasks/` or `.tasks/.archive/`). */
@@ -217,10 +282,15 @@ export interface ResolveSuffixOptions {
   qualify?: (id: string) => string;
 }
 
+/** How many ids a not-found answer names: enough to pick from, not a listing. */
+const NEAR_LIMIT = 5;
+
 /**
  * Resolve a command-line path against the given ids: an exact id wins;
  * otherwise the single id ending with `/<arg>`. Several candidates are a usage
- * error naming them; none is not-found.
+ * error naming them; none is not-found, and then the answer names the ids
+ * that contain the text, a few at most: addressing stays exact, and a person
+ * who typed part of a name sees the whole of it.
  */
 export function resolveSuffix(
   arg: string,
@@ -231,8 +301,9 @@ export function resolveSuffix(
   const show = options.qualify ?? ((id: string) => id);
   assertTaskPath(arg, "task");
 
+  const all = [...ids];
   const candidates: string[] = [];
-  for (const id of ids) {
+  for (const id of all) {
     if (id === arg) return id;
     if (id.endsWith(`/${arg}`)) candidates.push(id);
   }
@@ -248,5 +319,17 @@ export function resolveSuffix(
     );
   }
 
-  throw TaskError.notFound(`No task matches "${argument}".`, { argument });
+  const near = all.filter((id) => id.includes(arg)).sort(compareIds);
+  if (near.length === 0) {
+    throw TaskError.notFound(`No task matches "${argument}".`, { argument });
+  }
+  const shown = near.slice(0, NEAR_LIMIT).map(show);
+  const more =
+    near.length > shown.length
+      ? `, and ${near.length - shown.length} more`
+      : "";
+  throw TaskError.notFound(
+    `No task matches "${argument}". ${near.length === 1 ? "The id that contains it is" : "Ids that contain it:"} ${shown.join(", ")}${more}. A task is named by its id in full, or by the last names of it, whole (b/c for a/b/c).`,
+    { argument, candidates: shown },
+  );
 }

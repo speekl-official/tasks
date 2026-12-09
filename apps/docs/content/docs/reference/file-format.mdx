@@ -31,7 +31,7 @@ page is enough.
     <anything else>   workspace content, never parsed
     <segment>/        a child task, a group, or workspace content
   .archive/           archived tasks, at their former paths
-  .locks/             the tree lock and the session registry; never committed
+  .locks/             the tree lock, the session registry, the last check results; never committed
 ```
 
 A directory that takes part in the tree — a group or a task — has a name matching
@@ -69,8 +69,10 @@ updated: "2026-09-21T16:40:12Z"
 ## Notes
 ```
 
-The frontmatter is **machine-owned**: every field has a command, and the CLI rewrites
-the block in canonical form. The markdown body is **yours** — edit it freely.
+The CLI writes the frontmatter in canonical form: the convention's fields change through
+it (every field has a command), and a key of the project's own through `tasks set` and
+`tasks unset`, by hand only where they cannot express the value (a list, a mapping, a
+number). The markdown body is **yours** — edit it freely.
 
 | Field             | Type                                 | Default  | Meaning                                                                                       |
 | ----------------- | ------------------------------------ | -------- | --------------------------------------------------------------------------------------------- |
@@ -78,12 +80,13 @@ the block in canonical form. The markdown body is **yours** — edit it freely.
 | `priority`        | `urgent`, `high`, `normal`, `low`    | `normal` | How the task ranks in `ready`. Set by `new --priority` and `priority`.                        |
 | `depends_on`      | reference list                       | `[]`     | The start gate. Edited by `dep add` / `dep rm`.                                               |
 | `finishes_after`  | reference list                       | `[]`     | Finish-gate references beyond the task's own children. Edited by `after add` / `after rm`.    |
-| `assignee`        | actor or `null`                      | `null`   | Who must act next, and alone may transition the task while it is unclaimed. `assign`, `unassign`, `handoff`. |
+| `assignee`        | actor or `null`                      | `null`   | Who must act next, and who may transition the task while it is unclaimed — beside the assignees above it and the tree's owners ([Authorization](/docs/spec/lifecycle#authorization)). `assign`, `unassign`, `handoff`. |
 | `claimed_by`      | actor or `null`                      | `null`   | Who is working on it right now. Set by `claim`, cleared when the task leaves `IN_PROGRESS`.   |
 | `claimed_at`      | timestamp or `null`                  | `null`   | When that claim was taken.                                                                    |
 | `claimed_session` | session token or `null`              | `null`   | The claimant's session; `null` for a claim taken without one.                                 |
 | `created`         | timestamp                            | required | Creation time; never modified.                                                                |
 | `updated`         | timestamp                            | required | The last change to the frontmatter by the CLI.                                                |
+| `waits`           | `{for, by, since}`                   | absent   | In a tree that declares [`events`](/docs/reference/configuration#events) only: what the task waits for outside the tree. |
 
 The three claim fields are set and cleared together: all non-null while the task is
 `IN_PROGRESS` (except `claimed_session`, which may stay `null`), all `null` otherwise.
@@ -97,8 +100,10 @@ segment of its path. There is no `id` and no `phase` field: identity is the path
 Every write emits the frontmatter the same way, so repeated writes of unchanged state
 produce identical bytes and a diff shows only a change of meaning:
 
-1. The ten fields in the order of the table, then any key the file carried that the
-   convention does not define, in the order read, its value unchanged (a key that looks
+1. The ten fields in the order of the table; then `waits`, where the tree declares
+   `events` and the task has a wait, on one line:
+   `waits: {for: landing, by: alice, since: "2026-11-25T23:48:15Z"}`; then any key the file
+   carried that the convention does not define, in the order read, its value unchanged (a key that looks
    like an integer comes first among them, in JavaScript object order).
 2. Lists as flow sequences: `[a, b]`, or `[]`.
 3. Timestamps double-quoted, ISO 8601 UTC at second precision with `Z`; `null` for an
@@ -110,8 +115,15 @@ produce identical bytes and a diff shows only a change of meaning:
 finishes_after: ["../acme-api:auth-rework/wire-refresh"]
 ```
 
-Comments in the frontmatter are not kept. A key the convention does not define survives
-every write and is reported by `validate` as a warning (`unknown-key`).
+Comments in the frontmatter are not kept. A key the convention does not define is the
+project's own: it survives every write, is written only by
+[`tasks set` and `tasks unset`](/docs/reference/commands#tasks-set-and-tasks-unset) or by
+hand, is reported by `validate` as a warning
+(`unknown-key`) unless `config.yml` lists it under
+[`custom_fields`](/docs/reference/configuration#custom_fields) — then a key outside the
+list is an error (`undeclared-key`) and a listed one is not reported — and comes with the
+task object as [`custom_fields`](/docs/reference/json-contract#the-task-object), which
+`show` and `resume` print as a `custom fields` block after the fields.
 
 ### The body
 
@@ -125,17 +137,20 @@ follows it:
   the provenance of decisions ("2026-09-21, alice: keep the legacy route"). Progress
   never goes here; it goes into `state.md` and the log.
   [`tasks note`](/docs/reference/commands#tasks-note) appends one, dated and attributed —
-  the one edit of the body the CLI makes.
+  the one text the CLI itself adds to a body.
 
-The CLI never rewrites or reorders the body — `tasks note` appends under `## Notes` and
-nothing else — except to normalize leading and trailing
-whitespace when it writes the file.
+The CLI never rewrites or reorders the body except to normalize leading and trailing
+whitespace when it writes the file, and in the writes you ask for: `tasks note` appends
+under `## Notes`; [`tasks edit`](/docs/reference/commands#tasks-edit) replaces the body
+with what you saved in your editor, refused when it changed meanwhile; and
+[`tasks new`](/docs/reference/commands#tasks-new) writes the body it scaffolds, with
+`--description` under `## Description`, or with `--edit` what you saved.
 
 ## The workspace files
 
 | File        | Concern                                         | Mode                                                        |
 | ----------- | ----------------------------------------------- | ----------------------------------------------------------- |
-| `task.md`   | Definition and acceptance; later inputs in Notes | Body edited in place; frontmatter machine-owned             |
+| `task.md`   | Definition and acceptance; later inputs in Notes | Body edited in place; the convention's fields through the CLI |
 | `state.md`  | Where the work is now: done, verified, open, next | Replaced in full through `tasks state` — never appended     |
 | `design.md` | Decisions and why; rejected alternatives        | Edited in place                                             |
 | `plan.md`   | How: steps, files, verification                 | Edited in place; may be superseded                          |
@@ -169,7 +184,9 @@ recommended structure is four sections:
 ```
 
 _Open_ names every uncommitted file and branch the work leaves behind — anything a
-reader would otherwise find unexplained in the working tree. Its presence drives three
+reader would otherwise find unexplained in the working tree. The file stays short — a
+screen, about twenty lines — naming results and the commits that carry them rather than
+the steps that produced them, which are `log.md`'s; each write replaces it whole. Its presence drives three
 rules: `pause` and `handoff` need it, `release` refuses it, and `schedule` and `reopen`
 return a task to `PAUSED` rather than `TODO` when it exists. A `BACKLOG` task with a
 `state.md` at or beneath it is **parked**: started, then set aside.
@@ -272,6 +289,7 @@ Transient, private to one working copy, and never committed:
 | ---------------------------- | ---------------------------------------------------------------------------------------------- |
 | `.locks/tree.lock`           | The tree lock, created exclusively for each write and removed after it. The holder touches it every 2.5 seconds; one older than 10 seconds belongs to a dead process and is reclaimed. |
 | `.locks/sessions/<token>`    | A session's heartbeat: its modification time is the session's last activity. Empty while the session runs; the single line `ended` after `session-end`. Tokens are file names: two that differ only in case share one file on a case-insensitive filesystem, and a name Windows reserves (`CON`, `NUL`) cannot be a token there. |
+| `.locks/checks.json`         | What the last run of each event's check said, kept by [`tasks events check`](/docs/reference/commands#tasks-events-check) so that `--every` can spare a run: when it ran, whether it failed, and its result for each waiting task. It decides nothing, and deleting it costs one run. |
 
 A heartbeat file that no claim names is removed by later commands once it is older than
 the session timeout or marked `ended`; one a claim names stays at any age, because it is

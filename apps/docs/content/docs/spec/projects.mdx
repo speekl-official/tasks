@@ -9,8 +9,8 @@ A tree MAY declare the other trees it works with:
 ```yaml
 projects:
   backend: ../backend
-  cli: ../arkveil-cli
-  sdk: ../arkveil-js
+  cli: ../cli
+  sdk: ../sdk-js
 ```
 
 - Keys are **aliases** and MUST match the segment pattern. Values are paths relative to the
@@ -23,7 +23,12 @@ projects:
   files — addressing the task by alias. Every such write takes **that** tree's lock. A `move` or a
   `migrate` run from this tree also rewrites references in every tree it lists, one tree at a time
   under each tree's lock (see [Relocation](/docs/spec/identity#relocation-and-renaming)). A tree that is reached by a
-  bare relative path without being listed is read-only, as in v1.
+  bare relative path without being listed is read-only, as in v1. The local configuration is what
+  grants such a write, so it MUST be decided by that configuration as it is once the written tree's
+  lock is held: the acting actor listed by the local roster, and the tree still listed, under the
+  alias the command named or, for a write no argument named, under any alias. Otherwise nothing is
+  written: an alias that is gone is unknown, as on a new run, and one that names another tree now,
+  or a tree no alias lists any more, is a conflict.
 - **Aggregation.** When `projects:` is non-empty, overview queries (`ready`, `mine`, `list`,
   `tree`, and log queries by time) MUST span the local tree and every listed project by default,
   MUST qualify every foreign id with its alias, and MUST offer a way to restrict to the local

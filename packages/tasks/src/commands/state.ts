@@ -1,20 +1,24 @@
-import { spawn } from "node:child_process";
-import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 
 import { Command } from "commander";
 
 import type { CommandContext } from "../context.js";
 import { openContext } from "../context.js";
-import type { Addressed } from "../core/archive.js";
-import { addressTree, authorize, displayPath } from "../core/archive.js";
+import {
+  addressTree,
+  authorize,
+  displayPath,
+  resolveIn,
+} from "../core/archive.js";
 import { withMutation } from "../core/mutate.js";
-import { resolveTaskArg } from "../core/tree.js";
 import { STATE_FILENAME } from "../core/types.js";
 import { readState, writeState } from "../core/workspace.js";
-import { TaskError, isTaskError } from "../errors.js";
-import { emitJson, ui, writeErr, writeOut } from "../output.js";
+import { TaskError } from "../errors.js";
+import { emitJson, ui, uiErr, writeErr, writeOut } from "../output.js";
+import type { EditedTask } from "./edit.js";
+import { editedTask, pinTask } from "./edit.js";
+import type { EditTarget } from "./editor.js";
+import { discardEdit, editInEditor, keptEdit } from "./editor.js";
 
 /** What `--edit` opens when the task has no resume point yet. */
 export const STATE_SKELETON = "## Done\n\n## Verified\n\n## Open\n\n## Next\n";
@@ -47,89 +51,13 @@ export async function readStdin(
   return Buffer.concat(chunks).toString("utf8");
 }
 
-/** `VISUAL`, then `EDITOR`; an empty variable counts as unset. */
-function editorCommand(): string {
-  for (const name of ["VISUAL", "EDITOR"]) {
-    const value = process.env[name];
-    if (value !== undefined && value.trim() !== "") return value;
-  }
-  throw TaskError.usage(
+/** `state --edit`: the copy the editor opens, and what its messages say. */
+const STATE_EDIT: EditTarget = {
+  filename: STATE_FILENAME,
+  what: STATE_FILENAME,
+  noEditor:
     "--edit needs an editor: set VISUAL or EDITOR, or pipe the new state.md to `tasks state <task>` on standard input.",
-    { variables: ["VISUAL", "EDITOR"] },
-  );
-}
-
-/**
- * Run the editor on `file` with the terminal handed over, and resolve with
- * how it ended. The variable is a shell command line (`code --wait` works),
- * so it runs through the shell with the file as its argument, as git does.
- */
-function runEditor(
-  editor: string,
-  file: string,
-): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
-  return new Promise((resolve, reject) => {
-    const child =
-      process.platform === "win32"
-        ? spawn(`${editor} "${file}"`, { shell: true, stdio: "inherit" })
-        : spawn("/bin/sh", ["-c", `${editor} "$@"`, editor, file], {
-            stdio: "inherit",
-          });
-    child.once("error", reject);
-    child.once("exit", (code, signal) => resolve({ code, signal }));
-  });
-}
-
-interface Edited {
-  content: string;
-  /** The editor's copy, kept when the write is refused so no text is lost. */
-  file: string;
-  dir: string;
-}
-
-/**
- * Open a copy of `initial` in the caller's editor, outside the tree lock (an
- * editing session can last minutes), and return what it saved. A non-zero
- * exit is the person's way to abandon the edit: nothing is written.
- */
-async function editInEditor(initial: string): Promise<Edited> {
-  const editor = editorCommand();
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "tasks-state-"));
-  const file = path.join(dir, STATE_FILENAME);
-  try {
-    await fs.writeFile(file, initial, "utf8");
-    const { code, signal } = await runEditor(editor, file);
-    if (code !== 0) {
-      const how =
-        code === null
-          ? `was terminated by ${signal ?? "a signal"}`
-          : `exited with code ${code}`;
-      throw TaskError.conflict(`The editor ${how}; state.md was not written.`, {
-        kind: "editor",
-        editor,
-        code,
-        signal,
-      });
-    }
-    return { content: await fs.readFile(file, "utf8"), file, dir };
-  } catch (err) {
-    await fs.rm(dir, { recursive: true, force: true });
-    throw err;
-  }
-}
-
-/** A refused write, naming where the edited text was kept. */
-function keptEdit(err: unknown, file: string): unknown {
-  if (!isTaskError(err)) return err;
-  return new TaskError(
-    err.code,
-    `${err.message} Your edit is kept at ${file}.`,
-    {
-      ...err.details,
-      kept: file,
-    },
-  );
-}
+};
 
 function assertNotEmpty(content: string): void {
   if (content.trim().length === 0) {
@@ -142,17 +70,18 @@ function assertNotEmpty(content: string): void {
 
 async function writeResumePoint(
   context: CommandContext,
-  addressed: Addressed,
+  target: EditedTask,
   content: string,
   options: StateOptions,
   /** The `state.md` the editor started from, `undefined` without --edit. */
   basis: string | null | undefined,
 ): Promise<StateResult> {
-  const { load, path: taskPath } = addressed;
   // No transition, no log entry, no manifest change. index.md is refreshed
-  // as after any write: whether state.md exists decides `parked`.
-  return withMutation(context, load, async (fresh) => {
-    const task = resolveTaskArg(fresh.tree, taskPath);
+  // as after any write: whether state.md exists decides `parked`. The task
+  // is the one the argument resolved to before input was read or the editor
+  // opened, looked up again by its id, in the directory it had then.
+  return withMutation(context, target.load, async (fresh) => {
+    const task = await editedTask(context, fresh.load, target);
     const shown = context.projects.qualify(fresh.load, task.id);
     // The fence: re-checked inside the lock, so a session whose claim was
     // taken over learns of it here instead of overwriting the new
@@ -160,6 +89,7 @@ async function writeResumePoint(
     await authorize(fresh.tree, task, context.identity, {
       force: options.force,
       label: shown,
+      command: "state",
     });
     if (basis !== undefined && (await readState(task.dir)) !== basis) {
       throw TaskError.conflict(
@@ -200,26 +130,30 @@ export function stateCommand(): Command {
 
       // Fail before reading input or opening an editor when the write would
       // be refused anyway; the lock re-checks all of it.
-      const task = resolveTaskArg(addressed.load.tree, addressed.path);
+      const task = resolveIn(context, addressed.load, addressed.path);
       await authorize(addressed.load.tree, task, context.identity, {
         force: options.force,
         label: context.projects.qualify(addressed.load, task.id),
+        command: "state",
       });
 
       let result: StateResult;
       if (options.edit === true) {
+        const target = await pinTask(context, addressed.load, task);
         const basis = await readState(task.dir);
-        const edited = await editInEditor(basis ?? STATE_SKELETON);
+        const edited = await editInEditor(basis ?? STATE_SKELETON, STATE_EDIT, {
+          json: context.json,
+        });
         try {
           assertNotEmpty(edited.content);
         } catch (err) {
-          await fs.rm(edited.dir, { recursive: true, force: true });
+          await discardEdit(edited.dir);
           throw err;
         }
         try {
           result = await writeResumePoint(
             context,
-            addressed,
+            target,
             edited.content,
             options,
             basis,
@@ -228,21 +162,22 @@ export function stateCommand(): Command {
           // The editor's copy stays, so the person's text is never lost.
           throw keptEdit(err, edited.file);
         }
-        await fs.rm(edited.dir, { recursive: true, force: true });
+        await discardEdit(edited.dir);
       } else {
         // A hint on stderr would break the one JSON document an error is.
         if (process.stdin.isTTY && !context.json) {
           writeErr(
-            ui.dim(
+            uiErr.dim(
               "Reading the new state.md from standard input; end it with Ctrl-D (or use --edit).",
             ),
           );
         }
+        const target = await pinTask(context, addressed.load, task, "input");
         const content = await readStdin();
         assertNotEmpty(content);
         result = await writeResumePoint(
           context,
-          addressed,
+          target,
           content,
           options,
           undefined,

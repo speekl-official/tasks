@@ -1,6 +1,7 @@
 import path from "node:path";
+import { Readable } from "node:stream";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { HooksInstallJson } from "../src/commands/hooks.js";
 import type {
@@ -361,7 +362,337 @@ describe("validate", () => {
   });
 });
 
+describe("owners", () => {
+  /** A flat tree: groups, no epics, so nobody is an ancestor's assignee. */
+  const PEOPLE = { alice: null, bob: null, agent: "the coding agent" };
+  const GIVEN = {
+    "ops/a": { assignee: "agent" },
+    "ops/b": { assignee: "agent" },
+    "ops/c": { assignee: "agent" },
+    "ops/d": { assignee: "agent" },
+    "ops/e": { assignee: "agent" },
+    "ops/free": {},
+    "ops/hers": { assignee: "alice" },
+    "ops/live": {
+      status: "IN_PROGRESS" as const,
+      claimed_by: "agent",
+      claimed_session: "s1",
+      assignee: "agent",
+      state: true,
+    },
+    "ops/gone": {
+      status: "IN_PROGRESS" as const,
+      claimed_by: "agent",
+      claimed_session: "s0",
+      assignee: "agent",
+      state: true,
+    },
+  };
+
+  async function tree(owners?: string[]): Promise<void> {
+    sandbox = await treeSandbox({ actors: PEOPLE, owners, tasks: GIVEN });
+    await sandbox.write(".tasks/.locks/sessions/s1", "");
+    await sandbox.write(".tasks/.locks/sessions/s0", "ended\n");
+  }
+
+  const as = (actor: string) => ({ env: { [ACTOR_ENV]: actor } });
+
+  /** What a planner does to a task given to the agent, one task each. */
+  const PLANNING: Array<[string, string[]]> = [
+    ["ops/a", ["priority", "ops/a", "high"]],
+    ["ops/b", ["defer", "ops/b"]],
+    ["ops/c", ["unassign", "ops/c"]],
+    ["ops/d", ["done", "ops/d", "-m", "done elsewhere"]],
+    ["ops/e", ["claim", "ops/e"]],
+  ];
+
+  it("lets an owner replan what was assigned to the agent, without force", async () => {
+    await tree(["alice"]);
+    for (const [id, argv] of PLANNING) {
+      const result = await sandbox.runWith(as("alice"), ...argv, "--json");
+      expect(result.code, argv.join(" ")).toBe(0);
+      expect(result.json<TaskWithDerivedJson>().id).toBe(id);
+    }
+    expect((await frontmatterOf(sandbox, "ops/a")).priority).toBe("high");
+    expect((await frontmatterOf(sandbox, "ops/b")).status).toBe("BACKLOG");
+    expect((await frontmatterOf(sandbox, "ops/c")).assignee).toBeNull();
+    expect((await frontmatterOf(sandbox, "ops/d")).status).toBe("DONE");
+    expect((await frontmatterOf(sandbox, "ops/e")).claimed_by).toBe("alice");
+    // Nothing was forced: the log says what happened and no more.
+    expect(await sandbox.read(".tasks/ops/b/log.md")).not.toContain("forced");
+  });
+
+  it("lets an owner make the other writes too: state.md, a dependency, a delete", async () => {
+    await tree(["alice"]);
+    vi.spyOn(process, "stdin", "get").mockReturnValue(
+      Readable.from([
+        Buffer.from("## Next\n- ask the provider\n"),
+      ]) as unknown as typeof process.stdin,
+    );
+    const state = await sandbox.runWith(
+      as("alice"),
+      "state",
+      "ops/a",
+      "--json",
+    );
+    expect(state.code).toBe(0);
+    expect(await sandbox.read(".tasks/ops/a/state.md")).toContain(
+      "ask the provider",
+    );
+    expect(
+      (await sandbox.runWith(as("alice"), "dep", "add", "ops/b", "ops/free"))
+        .code,
+    ).toBe(0);
+    expect((await sandbox.runWith(as("alice"), "delete", "ops/c")).code).toBe(
+      0,
+    );
+  });
+
+  it("keeps a live claim out of an owner's reach, and lets an owner past an orphaned one", async () => {
+    await tree(["alice"]);
+    for (const argv of [
+      ["priority", "ops/live", "high"],
+      ["pause", "ops/live", "-m", "stop"],
+      ["defer", "ops/live"],
+    ]) {
+      const refused = await sandbox.runWith(as("alice"), ...argv, "--json");
+      expect(refused.code, argv.join(" ")).toBe(4);
+      expect(errorOf(refused).details, argv.join(" ")).toMatchObject({
+        kind: argv[0] === "defer" ? "illegal-transition" : "authorization",
+      });
+    }
+    const forced = await sandbox.runWith(
+      as("alice"),
+      "priority",
+      "ops/live",
+      "high",
+      "--force",
+    );
+    expect(forced.code).toBe(0);
+
+    // The session that held `ops/gone` ended: the claim protects nothing.
+    const past = await sandbox.runWith(
+      as("alice"),
+      "pause",
+      "ops/gone",
+      "-m",
+      "taking it back",
+      "--json",
+    );
+    expect(past.code).toBe(0);
+    expect(await sandbox.read(".tasks/ops/gone/log.md")).toContain(
+      "supersedes agent s:s0",
+    );
+  });
+
+  it("refuses a person who is no owner as it always did, naming the owner", async () => {
+    await tree(["alice"]);
+    for (const [, argv] of PLANNING) {
+      const refused = await sandbox.runWith(as("bob"), ...argv, "--json");
+      expect(refused.code, argv.join(" ")).toBe(4);
+      const error = errorOf(refused);
+      expect(error.details, argv.join(" ")).toMatchObject({
+        kind: "authorization",
+        assignee: "agent",
+      });
+      expect(error.message).toContain(
+        "only agent, the assignee of an ancestor or the owner of this tree (alice) may",
+      );
+    }
+    expect((await frontmatterOf(sandbox, "ops/a")).priority).toBe("normal");
+  });
+
+  it("refuses everyone but the assignee in a tree that names no owners", async () => {
+    await tree();
+    for (const [, argv] of PLANNING) {
+      const refused = await sandbox.runWith(as("alice"), ...argv, "--json");
+      expect(refused.code, argv.join(" ")).toBe(4);
+      const error = errorOf(refused);
+      expect(error.details, argv.join(" ")).toMatchObject({
+        kind: "authorization",
+      });
+      expect(error.message).toContain(
+        "only agent or the assignee of an ancestor may",
+      );
+      expect(error.message).not.toContain("owner");
+    }
+  });
+
+  it("changes nobody's ready set: an owner holds nothing", async () => {
+    const ids = async (actor: string): Promise<string[]> => {
+      const result = await sandbox.runWith(as(actor), "ready", "--json");
+      return result
+        .json<{ tasks: TaskWithDerivedJson[] }>()
+        .tasks.map((task) => task.id);
+    };
+    await tree();
+    const without = { agent: await ids("agent"), alice: await ids("alice") };
+    await sandbox.cleanup();
+    await tree(["alice"]);
+    expect({ agent: await ids("agent"), alice: await ids("alice") }).toEqual(
+      without,
+    );
+    // The agent's queue, and for the owner only what is free or hers.
+    expect(without.agent).toEqual([
+      "ops/a",
+      "ops/b",
+      "ops/c",
+      "ops/d",
+      "ops/e",
+      "ops/free",
+    ]);
+    expect(without.alice).toEqual(["ops/free", "ops/hers"]);
+    // An assigned task held nothing more for being reachable by an owner.
+    const mine = await sandbox.runWith(as("alice"), "mine", "--json");
+    expect(
+      mine.json<{ tasks: TaskWithDerivedJson[] }>().tasks.map((t) => t.id),
+    ).toEqual(["ops/hers"]);
+  });
+
+  it.each([
+    ["an owner the roster does not list", "owners: [carol]", "is not listed"],
+    ["the agent", "owners: [agent]", "is an agent"],
+    ["an actor of type agent", "owners: [codex]", "is an agent"],
+  ])(
+    "refuses %s as a usage error on every command",
+    async (_what, key, said) => {
+      sandbox = await treeSandbox({
+        actors: { ...PEOPLE, codex: { type: "agent" } },
+        tasks: { a: {} },
+      });
+      const file = configFile(sandbox);
+      await sandbox.write(file, `${await sandbox.read(file)}${key}\n`);
+      for (const argv of [["list"], ["show", "a"], ["done", "a", "-m", "x"]]) {
+        const result = await sandbox.run(...argv, "--json");
+        expect(result.code, argv.join(" ")).toBe(ExitCode.Usage);
+        const error = errorOf(result);
+        expect(error.message).toContain(said);
+        expect(error.details).toMatchObject({ file, key: "owners" });
+      }
+      // Nothing ran: the tree is refused before any command reads it.
+      expect(await sandbox.read(".tasks/a/task.md")).toContain("status: TODO");
+    },
+  );
+
+  it("refuses the agent's name as an owner whatever type the roster gives it", async () => {
+    sandbox = await treeSandbox({
+      actors: { ...PEOPLE, agent: { type: "person" } },
+      tasks: { a: {} },
+    });
+    const file = configFile(sandbox);
+    await sandbox.write(file, `${await sandbox.read(file)}owners: [agent]\n`);
+    const result = await sandbox.run("list", "--json");
+    expect(result.code).toBe(ExitCode.Usage);
+    const error = errorOf(result);
+    expect(error.message).toContain(
+      `owner "agent" is an agent: the name is the coding agent's by convention, whatever type the roster gives it, and an owner is a person. Name the person who owns the tree instead.`,
+    );
+    expect(error.details).toMatchObject({ file, key: "owners" });
+  });
+
+  it("applies the owners of the tree that holds the task", async () => {
+    sandbox = await treeSandbox({ actors: PEOPLE, owners: ["alice"] });
+    await sandbox.project("api", "../api", {
+      actors: PEOPLE,
+      tasks: { x: { assignee: "agent" } },
+    });
+    // Alice owns the local tree, not the listed one.
+    const refused = await sandbox.runWith(
+      as("alice"),
+      "priority",
+      "api:x",
+      "high",
+      "--json",
+    );
+    expect(refused.code).toBe(4);
+    expect(errorOf(refused).message).not.toContain("owner");
+  });
+});
+
 describe("tasks actors", () => {
+  it("says who is an owner, with a key only where the tree names owners", async () => {
+    sandbox = await treeSandbox({
+      actors: ROSTER,
+      owners: ["alice"],
+      tasks: { a: { assignee: "zed" } },
+    });
+    const json = (await sandbox.run("actors", "--json")).json<ActorsJson>();
+    expect(json.actors.map((row) => [row.actor, row.owner])).toEqual([
+      ["alice", true],
+      ["tester", false],
+      ["agent", false],
+      ["zed", false],
+    ]);
+    const out = plain((await sandbox.run("actors")).stdout);
+    expect(out).toMatch(/^alice +person · owner +maintainer/m);
+    expect(out).toMatch(/^tester \(you\) +person +—$/m);
+    expect(out).toContain(
+      "3 listed actors · owner alice: may write to any task no live claim protects",
+    );
+
+    await sandbox.cleanup();
+    sandbox = await treeSandbox({ actors: ROSTER, tasks: { a: {} } });
+    const plainTree = (
+      await sandbox.run("actors", "--json")
+    ).json<ActorsJson>();
+    for (const row of plainTree.actors) expect(row).not.toHaveProperty("owner");
+    expect(plain((await sandbox.run("actors")).stdout)).not.toContain("owner");
+  });
+
+  it("lists an owner of a tree without a roster", async () => {
+    sandbox = await treeSandbox({ owners: ["carol"], tasks: { a: {} } });
+    const json = (await sandbox.run("actors", "--json")).json<ActorsJson>();
+    expect(json.actors).toEqual([
+      {
+        actor: "carol",
+        type: "person",
+        description: null,
+        listed: false,
+        claimed: 0,
+        assigned: 0,
+        owner: true,
+      },
+      {
+        actor: "tester",
+        type: "person",
+        description: null,
+        listed: false,
+        claimed: 0,
+        assigned: 0,
+        owner: false,
+      },
+    ]);
+  });
+
+  it("lists an actor that only an open task's wait names, without counting it", async () => {
+    sandbox = await treeSandbox({
+      events: { answer: "someone answers outside the tree" },
+      tasks: {
+        asked: { waits: { for: "answer", by: "reviewer" } },
+        closed: { status: "DONE", waits: { for: "answer", by: "gone" } },
+      },
+    });
+    const json = (await sandbox.run("actors", "--json")).json<ActorsJson>();
+    expect(json.actors).toEqual([
+      {
+        actor: "reviewer",
+        type: "person",
+        description: null,
+        listed: false,
+        claimed: 0,
+        assigned: 0,
+      },
+      {
+        actor: "tester",
+        type: "person",
+        description: null,
+        listed: false,
+        claimed: 0,
+        assigned: 0,
+      },
+    ]);
+  });
+
   async function roster(): Promise<void> {
     sandbox = await treeSandbox({
       actors: ROSTER,
@@ -454,7 +785,7 @@ describe("tasks actors", () => {
     expect(out).toMatch(/^tester \(you\) +person +1 claimed$/m);
     expect(out).toMatch(/^agent +agent +the coding agent +—$/m);
     expect(out).toMatch(
-      /^zed +person +not listed in this tree's config.yml +1 assigned$/m,
+      /^zed +person +! not listed in this tree's config.yml +1 assigned$/m,
     );
     expect(out).toContain("3 listed actors · projects backend");
   });
@@ -482,6 +813,37 @@ describe("tasks actors", () => {
     ]);
     expect(plain((await sandbox.run("actors")).stdout)).toContain(
       "config.yml lists no actors: any name may be assigned",
+    );
+  });
+
+  it("names the manifests it could not count, as mine does", async () => {
+    await roster();
+    // Whoever claimed these is unknown: the counts are not the whole answer.
+    const broken = "---\nclaimed_by: [alice\n---\n";
+    await sandbox.write(".tasks/b/task.md", broken);
+    await sandbox.write("../backend/.tasks/y/task.md", broken);
+
+    const mine = await sandbox.run("mine", "--json");
+    const expected = mine.json<{ malformed: unknown[] }>().malformed;
+    expect(expected).toHaveLength(2);
+    const result = await sandbox.run("actors", "--json");
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe("");
+    const json = result.json<ActorsJson>();
+    expect(json.malformed).toEqual(expected);
+    // The rest is counted as before: b's claim is not among them.
+    expect(json.actors[0]).toMatchObject({ actor: "alice", claimed: 0 });
+
+    // For a person, the same warnings `mine` prints, after the roster.
+    const warnings = (text: string) =>
+      plain(text)
+        .split("\n")
+        .filter((line) => line.startsWith("! malformed "));
+    const human = await sandbox.run("actors");
+    expect(human.code).toBe(0);
+    expect(warnings(human.stdout)).toHaveLength(2);
+    expect(warnings(human.stdout)).toEqual(
+      warnings((await sandbox.run("mine")).stdout),
     );
   });
 });

@@ -158,6 +158,32 @@ export async function lastSeen(
   return `${(await fs.stat(file)).mtime.toISOString().slice(0, 19)}Z`;
 }
 
+/**
+ * Every file under the tree with its content, the lock directory included:
+ * what "nothing was written" is checked against.
+ */
+export async function treeFiles(
+  sandbox: Sandbox,
+): Promise<Record<string, string>> {
+  const out: Record<string, string> = {};
+  const walk = async (dir: string): Promise<void> => {
+    for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        out[`${path.relative(sandbox.tasksDir, full)}/`] = "";
+        await walk(full);
+      } else {
+        out[path.relative(sandbox.tasksDir, full)] = await fs.readFile(
+          full,
+          "utf8",
+        );
+      }
+    }
+  };
+  await walk(sandbox.tasksDir);
+  return out;
+}
+
 /** Human output without colour codes. */
 export function plain(text: string): string {
   return stripVTControlCharacters(text);

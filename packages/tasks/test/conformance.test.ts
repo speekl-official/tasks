@@ -17,6 +17,7 @@ import type {
 import { applyTransition, claimNext } from "../src/core/transitions.js";
 import type {
   BlockedByJson,
+  CheckJson,
   CollectionJson,
   SessionCheckJson,
   SessionEndJson,
@@ -25,6 +26,7 @@ import type {
   ValidationJson,
 } from "../src/core/types.js";
 import { SITUATIONS } from "../src/core/types.js";
+import { compactAge } from "../src/core/time.js";
 import { isTaskError } from "../src/errors.js";
 import type { TreeSpec } from "./fixtures.js";
 import { DEFAULT_STATE, FIXTURE_TIME, writeTree } from "./fixtures.js";
@@ -392,9 +394,10 @@ describe("Self-checking", () => {
         started: false,
         liveness: null,
         last_seen: null,
+        yours: null,
       };
       const notDone = (ref: string): BlockedByJson[] => [
-        { ref, reason: "not-done", status: "TODO" },
+        { ref, task: ref, reason: "not-done", status: "TODO" },
       ];
       const expected: Record<string, Partial<TaskWithDerivedJson>> = {
         shipped: { situation: "done" },
@@ -466,7 +469,12 @@ describe("Self-checking", () => {
           blocked_by: notDone("free"),
         },
         deploy: { situation: "assigned", assignee: "alice" },
-        "my-deploy": { situation: "assigned", assignee: "tester", ready: true },
+        "my-deploy": {
+          situation: "assigned",
+          assignee: "tester",
+          ready: true,
+          yours: "inbox",
+        },
         "assigned-blocked": {
           situation: "assigned",
           assignee: "alice",
@@ -476,7 +484,12 @@ describe("Self-checking", () => {
         stranded: {
           situation: "blocked",
           blocked_by: [
-            { ref: "dropped", reason: "cancelled", status: "CANCELLED" },
+            {
+              ref: "dropped",
+              task: "dropped",
+              reason: "cancelled",
+              status: "CANCELLED",
+            },
           ],
         },
         "paused-waits": {
@@ -620,8 +633,8 @@ describe("Self-checking", () => {
       const labels: Record<string, string[]> = {
         worked: ["live"],
         "epic/c": ["live"],
-        crashed: [`orphaned since ${gone}`],
-        quit: [`orphaned since ${quit}`],
+        crashed: [`orphaned ${compactAge(gone)}`],
+        quit: [`orphaned ${compactAge(quit)}`],
         remote: ["unknown"],
         paused: ["started"],
         "paused-waits": ["started"],
@@ -1528,12 +1541,26 @@ describe("Self-checking", () => {
     expect((await frontmatterOf(s, "uses-epic")).status).toBe("TODO");
     expect(
       success<ShowJson>(await s.run("show", "uses-api", "--json")).blocked_by,
-    ).toEqual([{ ref: "epic/api", reason: "cancelled", status: "CANCELLED" }]);
+    ).toEqual([
+      {
+        ref: "epic/api",
+        task: "epic/api",
+        reason: "cancelled",
+        status: "CANCELLED",
+      },
+    ]);
+    // Seen from here, the backend's reference leads back into this tree,
+    // so the command line names its target bare.
     expect(
       success<ShowJson>(await s.run("show", "backend:client", "--json"))
         .blocked_by,
     ).toEqual([
-      { ref: "../repo:epic/api", reason: "cancelled", status: "CANCELLED" },
+      {
+        ref: "../repo:epic/api",
+        task: "epic/api",
+        reason: "cancelled",
+        status: "CANCELLED",
+      },
     ]);
   });
 
@@ -1595,6 +1622,271 @@ describe("Self-checking", () => {
       ["warning", "a"],
     ]);
   });
+
+  clause(
+    "a waiting task is absent from ready, is not taken by claim --next, holds its subtree, is claimed only with a message and stays writable by whoever could write to it",
+    async () => {
+      const s = await box({
+        events: { landing: "the change is merged" },
+        tasks: {
+          epic: {
+            status: "PAUSED",
+            state: true,
+            waits: { for: "landing", by: "alice" },
+          },
+          "epic/part": {},
+          // A leaf that nothing but its wait keeps from being ready.
+          leaf: { waits: { for: "landing" } },
+        },
+      });
+      const s1 = s.session("s1");
+      // Nothing is ready: not the waiting tasks, not what lies beneath them.
+      expect(ids(success<CollectionJson>(await s1("ready", "--json")))).toEqual(
+        [],
+      );
+      expect((await s1("claim", "--next", "--json")).code).toBe(3);
+      expect((await frontmatterOf(s, "leaf")).status).toBe("TODO");
+      expect(refusal(await s1("claim", "epic/part", "--json"))).toMatchObject({
+        code: 4,
+        kind: "held",
+      });
+
+      // Writable as before: the wait names alice and locks nobody out.
+      feedStdin("## Done\n\nThe review comments are in.\n");
+      expect((await s1("state", "epic")).code).toBe(0);
+      expect((await s1("priority", "epic", "high")).code).toBe(0);
+      expect(await s.read(".tasks/epic/task.md")).toContain(
+        "waits: {for: landing, by: alice",
+      );
+
+      // Claimed only with the reason work resumes; no force stands in for it.
+      for (const argv of [[], ["--force"]]) {
+        const silent = await s1("claim", "epic", ...argv, "--json");
+        expect({ argv, code: silent.code }).toEqual({ argv, code: 2 });
+      }
+      expect((await frontmatterOf(s, "epic")).status).toBe("PAUSED");
+      expect(
+        (await s1("claim", "epic", "-m", "review comments to address")).code,
+      ).toBe(0);
+      expect((await frontmatterOf(s, "epic")).status).toBe("IN_PROGRESS");
+      expect(await s.read(".tasks/epic/task.md")).not.toContain("waits");
+    },
+  );
+
+  clause(
+    "the commands of a wait are refused in a tree that does not declare events",
+    async () => {
+      const s = await box({
+        tasks: {
+          worked: {
+            status: "IN_PROGRESS",
+            claimed_by: "tester",
+            claimed_session: "s1",
+            state: true,
+          },
+          free: {},
+          paused: { status: "PAUSED", state: true },
+        },
+      });
+      const s1 = s.session("s1");
+      const before = await s.read(".tasks/worked/task.md");
+      for (const argv of [
+        ["pause", "worked", "--until", "landing", "-m", "ready for commit"],
+        ["wait", "free", "landing"],
+        ["unwait", "paused", "-m", "merged"],
+      ]) {
+        const result = await s1(...argv, "--json");
+        expect({ argv, code: result.code }).toEqual({ argv, code: 2 });
+        expect(errorOf(result)).toMatchObject({
+          code: "USAGE",
+          details: { key: "events" },
+        });
+      }
+      expect(await s.read(".tasks/worked/task.md")).toBe(before);
+      expect(await s.exists(".tasks/free/log.md")).toBe(false);
+    },
+  );
+
+  clause(
+    "a waits key there survives a round trip as a key of the project's own",
+    async () => {
+      const wait = { for: "landing", by: "alice", since: FIXTURE_TIME };
+      const s = await box({ tasks: { a: { extra: { waits: wait } } } });
+      const line = `waits: {for: landing, by: alice, since: "${FIXTURE_TIME}"}`;
+      expect(await s.read(".tasks/a/task.md")).toContain(`\n${line}\n---\n`);
+
+      // A write rewrites the frontmatter; the key rides along, uninterpreted.
+      expect((await s.run("priority", "a", "high")).code).toBe(0);
+      expect(await s.read(".tasks/a/task.md")).toContain(`\n${line}\n---\n`);
+      const shown = success<ShowJson>(await s.run("show", "a", "--json"));
+      expect(shown.custom_fields).toEqual({ waits: wait });
+      expect("waits" in shown).toBe(false);
+      // The task waits for nothing: it is ready, and anyone takes it.
+      expect(shown).toMatchObject({ situation: "ready", ready: true });
+      expect((await s.session("s1")("claim", "a")).code).toBe(0);
+    },
+  );
+
+  /**
+   * A tree with a checked event and two tasks that wait for it. The check is
+   * a script of the repository: it leaves a mark of its run, and then does
+   * what `body` says with `tasks`, the waiting tasks as it read them.
+   */
+  async function checkedBox(body: string): Promise<Sandbox> {
+    const s = await box({
+      events: {
+        landing: {
+          description: "the change is merged",
+          check: "node .tasks/checks/landing.mjs",
+        },
+      },
+      tasks: {
+        merged: { waits: { for: "landing" }, extra: { pr: 12 } },
+        pending: { status: "PAUSED", state: true, waits: { for: "landing" } },
+        free: {},
+      },
+    });
+    await s.write(
+      ".tasks/checks/landing.mjs",
+      `import fs from "node:fs";
+const tasks = JSON.parse(fs.readFileSync(0, "utf8"));
+fs.appendFileSync("check-ran.log", "ran\\n");
+${body}
+`,
+    );
+    return s;
+  }
+
+  /** Every file of the tree with its content, the transient `.locks/` aside. */
+  async function committedFiles(s: Sandbox): Promise<Record<string, string>> {
+    const out: Record<string, string> = {};
+    const walk = async (dir: string): Promise<void> => {
+      for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+        if (entry.name === ".locks") continue;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) await walk(full);
+        else
+          out[path.relative(s.tasksDir, full)] = await fs.readFile(
+            full,
+            "utf8",
+          );
+      }
+    };
+    await walk(s.tasksDir);
+    return out;
+  }
+
+  const PRINTS_THE_MERGED = `for (const task of tasks) {
+  if (task.custom_fields?.pr !== undefined) console.log(task.id + "\\tmerged as abc123");
+}`;
+
+  clause(
+    "events check, where it runs a project's commands, changes no file of the tree",
+    async () => {
+      const s = await checkedBox(PRINTS_THE_MERGED);
+      const before = await committedFiles(s);
+      const report = success<CheckJson>(
+        await s.session("s1")("events", "check", "--json"),
+      );
+      expect(
+        report.events[0]!.waiting.map((wait) => [
+          wait.id,
+          wait.happened,
+          wait.evidence,
+        ]),
+      ).toEqual([
+        ["merged", true, "merged as abc123"],
+        ["pending", false, null],
+      ]);
+      // The event has happened, and the task still waits: an actor ends it.
+      expect(await committedFiles(s)).toEqual(before);
+      expect(
+        success<ShowJson>(await s.run("show", "merged", "--json")).situation,
+      ).toBe("pending");
+    },
+  );
+
+  clause(
+    "a failed check concludes nothing about its tasks and leaves the exit code at 0",
+    async () => {
+      for (const body of [
+        // It printed a result, and then failed.
+        `${PRINTS_THE_MERGED}\nprocess.exit(3);`,
+        // A line that is no result of a task that waits for the event.
+        `${PRINTS_THE_MERGED}\nconsole.log("free\\tmerged as def456");`,
+      ]) {
+        const s = await checkedBox(body);
+        const result = await s.run("events", "check", "--json");
+        expect({ body, code: result.code }).toEqual({ body, code: 0 });
+        const report = success<CheckJson>(result);
+        expect(report).toMatchObject({ happened: 0, open: 2, failed: 1 });
+        expect(report.events[0]!.check!.failure).not.toBeNull();
+        expect(
+          report.events[0]!.waiting.map((wait) => [
+            wait.happened,
+            wait.evidence,
+          ]),
+        ).toEqual([
+          [null, null],
+          [null, null],
+        ]);
+        await s.cleanup();
+      }
+    },
+  );
+
+  clause(
+    "no command runs a check but events check and the one a session-start hook runs",
+    async () => {
+      const s = await checkedBox(PRINTS_THE_MERGED);
+      const s1 = s.session("s1");
+      for (const argv of [
+        ["mine"],
+        ["events"],
+        ["list"],
+        ["list", "--event", "landing"],
+        ["tree"],
+        ["ready"],
+        ["show", "merged"],
+        ["resume", "pending"],
+        ["validate"],
+        ["wait", "free", "landing"],
+        ["unwait", "free", "-m", "merged as def456"],
+        ["claim", "pending", "-m", "review comments to address"],
+        ["pause", "pending", "--until", "landing", "-m", "ready again"],
+        ["done", "merged", "-m", "merged as abc123"],
+      ]) {
+        const result = await s1(...argv, "--json");
+        expect({ argv, code: result.code }).toEqual({ argv, code: 0 });
+      }
+      // What a harness's hooks run, each with the harness's input: a tool
+      // call, the end of a turn, the end of a session, and a session start
+      // told to leave the checks out, run none.
+      const hook = async (...argv: string[]): Promise<void> => {
+        vi.spyOn(process, "stdin", "get").mockReturnValue(
+          Readable.from([
+            Buffer.from('{"session_id":"h1"}'),
+          ]) as unknown as typeof process.stdin,
+        );
+        const result = await s.run("hooks", "run", ...argv);
+        expect({ argv, code: result.code }).toEqual({ argv, code: 0 });
+      };
+      await hook("PostToolUse");
+      // The hook did its work, the heartbeat of its session, and no more.
+      expect(await s.exists(".tasks/.locks/sessions/h1")).toBe(true);
+      await hook("Stop");
+      await hook("SessionEnd");
+      await hook("SessionStart", "--no-check");
+      expect(await s.exists("check-ran.log")).toBe(false);
+
+      // The two that do: the hook of a session start, and `events check`.
+      await hook("SessionStart");
+      expect(await s.exists("check-ran.log")).toBe(true);
+      await fs.rm(path.join(s.dir, "check-ran.log"));
+      expect((await s1("events", "check", "--json")).code).toBe(0);
+      expect(await s.exists("check-ran.log")).toBe(true);
+    },
+  );
 
   clause(
     "a move rewrites every reference in the local tree and in listed trees and reports the ones in trees it cannot write",
@@ -1682,7 +1974,12 @@ describe("Self-checking", () => {
         success<ShowJson>(await s.run("show", "uses-tokens", "--json"))
           .blocked_by,
       ).toEqual([
-        { ref: "identity/tokens", reason: "not-done", status: "TODO" },
+        {
+          ref: "identity/tokens",
+          task: "identity/tokens",
+          reason: "not-done",
+          status: "TODO",
+        },
       ]);
       expect(
         success<ShowJson>(await s.run("show", "backend:client", "--json"))
@@ -1690,6 +1987,7 @@ describe("Self-checking", () => {
       ).toEqual([
         {
           ref: "../repo:identity/tokens",
+          task: "identity/tokens",
           reason: "not-done",
           status: "TODO",
         },

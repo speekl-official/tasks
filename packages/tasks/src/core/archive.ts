@@ -5,6 +5,7 @@ import path from "node:path";
 
 import type { CommandContext } from "../context.js";
 import { TaskError, isTaskError } from "../errors.js";
+import type { Config } from "./config.js";
 import type { SupersededClaim } from "./authorization.js";
 import { judgeAuthorization } from "./authorization.js";
 import {
@@ -23,6 +24,7 @@ import {
   isWithin,
   segmentsOf,
 } from "./ids.js";
+import type { Fresh } from "./mutate.js";
 import { withMutation } from "./mutate.js";
 import type { LoadedTree } from "./projects.js";
 import { claimLiveness } from "./sessions.js";
@@ -35,6 +37,7 @@ import {
   archivedTaskDir,
   descendantsOf,
   findArchivedTask,
+  findTask,
   hasLiveTask,
   isReservedPath,
   malformedAncestorOf,
@@ -49,7 +52,13 @@ import type {
   Status,
   TaskWithDerivedJson,
 } from "./types.js";
-import { LOG_FILENAME, TASK_FILENAME, isResolved } from "./types.js";
+import {
+  DESIGN_FILENAME,
+  LOG_FILENAME,
+  PLAN_FILENAME,
+  TASK_FILENAME,
+  isResolved,
+} from "./types.js";
 import {
   appendLogEntry,
   forcedSuffix,
@@ -79,6 +88,61 @@ const sameId: Qualify = (id) => id;
 
 function qualifierFor(context: CommandContext, load: LoadedTree): Qualify {
   return (id) => context.projects.qualify(load, id);
+}
+
+/**
+ * How a refusal names an id of `load` to whoever typed the argument: by
+ * the alias that was typed (`Projects.qualifyArgument`).
+ */
+function argumentQualifierFor(
+  context: CommandContext,
+  load: LoadedTree,
+): Qualify {
+  return (id) => context.projects.qualifyArgument(load, id);
+}
+
+/**
+ * The task a path or suffix names in `load`, by the suffix rule. A refusal
+ * names the argument, and offers its candidates, as the command line takes
+ * them: with the alias of a listed project (`peer:group/code`), so that
+ * following one addresses that project and not the local tree.
+ */
+export function resolveIn(
+  context: CommandContext,
+  load: LoadedTree,
+  path: string,
+): Task {
+  return resolveTaskArg(load.tree, path, {
+    qualify: argumentQualifierFor(context, load),
+  });
+}
+
+/**
+ * The id a write's argument names, resolved once, when the command is
+ * accepted: by the suffix rule, against `load` as it was read then, before
+ * the command waits for the tree's lock. Inside the lock the task is looked
+ * up by this id exactly (`acceptedTask`), so a tree that changed while the
+ * command waited never has the suffix rule applied to it a second time: a
+ * task that came to match the argument meanwhile is another task.
+ */
+export function acceptedId(
+  context: CommandContext,
+  load: LoadedTree,
+  path: string,
+): string {
+  return resolveIn(context, context.projects.latest(load), path).id;
+}
+
+/**
+ * The task at exactly `id` in `load`, the tree as re-read inside its lock:
+ * the one `acceptedId` named, or not found when it is no longer there.
+ */
+export function acceptedTask(
+  context: CommandContext,
+  load: LoadedTree,
+  id: string,
+): Task {
+  return findTask(load.tree, id, argumentQualifierFor(context, load));
 }
 
 /* ------------------------------------------------------------------------ */
@@ -136,6 +200,7 @@ export async function derivedTaskJson(
     snapshotFromContext(context),
     context.projects.latest(load),
     context.identity.actor,
+    context.identity.session,
   );
   const entry = derived.get(id);
   if (entry === undefined) {
@@ -155,8 +220,8 @@ export interface AuthorizeOptions {
   force?: boolean;
   /** The id as output names it: qualified for a listed project. */
   label?: string;
-  /** The command, for messages: `edit` by default, `delete`, `move`. */
-  command?: string;
+  /** The command, for messages: `state`, `dep`, `delete`, `move`. */
+  command: string;
 }
 
 export interface Authorization {
@@ -175,7 +240,7 @@ export async function authorize(
   tree: Tree,
   task: Task,
   identity: Identity,
-  options: AuthorizeOptions = {},
+  options: AuthorizeOptions,
 ): Promise<Authorization> {
   const fm = task.frontmatter;
   // Either claim signal counts, so a manifest whose claim fields disagree
@@ -187,10 +252,11 @@ export async function authorize(
   const verdict = judgeAuthorization({
     task,
     ancestors: ancestorsOf(tree, task.id),
+    owners: tree.config.owners,
     identity,
     claimed,
     shown: options.label ?? task.id,
-    command: options.command ?? "edit",
+    command: options.command,
   });
   if (verdict.admitted)
     return { forced: false, superseded: verdict.superseded };
@@ -551,7 +617,7 @@ export function readArchivedTask(
   archivePath: string,
 ): Task {
   const { tree } = load;
-  const shown = qualifierFor(context, load)(archivePath);
+  const shown = argumentQualifierFor(context, load)(archivePath);
   try {
     return findArchivedTask(tree, archivePath);
   } catch (err) {
@@ -621,79 +687,119 @@ export async function archiveTask(
   arg: string,
   options: ArchiveOptions = {},
 ): Promise<ArchiveResult> {
-  return withMutation(context, load, async (fresh) => {
-    const { tree } = fresh;
-    const qualify = qualifierFor(context, fresh.load);
-    const task = resolveTaskArg(tree, arg);
-    const shown = qualify(task.id);
-    const status = task.frontmatter.status;
-
-    if (!isResolvedTask(task)) {
-      throw TaskError.conflict(
-        `${shown} is ${status}; only a resolved task is archived. Close it first with \`tasks done\` or \`tasks cancel\`.`,
-        { id: shown, kind: "not-resolved", status },
-      );
-    }
-
-    const descendants = descendantsOf(tree, task.id);
-    const open = [
-      ...descendants.filter(isOpenTask).map((child) => child.id),
-      // Status unknown: it may be open, so it holds the subtree back.
-      ...malformedDescendantsOf(tree, task.id).map((entry) => entry.id),
-    ]
-      .sort(compareIds)
-      .map(qualify);
-    if (open.length > 0) {
-      throw TaskError.conflict(
-        `${shown} has open descendants: ${open.join(", ")}. Close or move them first.`,
-        { id: shown, kind: "open-descendants", open_descendants: open },
-      );
-    }
-
-    const destination = archivedTaskDir(tree, task.id);
-    // The log entry below creates log.md if the task has none yet.
-    const plan = await planMove(task.dir, destination, shown, [LOG_FILENAME]);
-
-    // Overridable last, so a forced retry cannot run into another refusal.
-    const dependents = await openReferrersOutside(context, fresh.load, task.id);
-    // A manifest that does not parse may hold references nobody can see.
-    if (options.reportUnreadable !== false) {
-      await reportUnreadable(context);
-    }
-    if (dependents.length > 0 && options.force !== true) {
-      const details: DependentsDetails = { id: shown, dependents };
-      throw TaskError.conflict(
-        `${shown} is referenced by ${dependents.join(", ")}; archived, it would leave them blocked for good. Remove those references first, or pass --force to archive it anyway.`,
-        { ...details, kind: "dependents" },
-      );
-    }
-
-    const forced = dependents.length > 0;
-    const logFile = path.join(task.dir, LOG_FILENAME);
-    const logged = await sizeOrNull(logFile);
-    await appendLogEntry(
-      task.dir,
-      logEntryFor(context.identity, fresh.now, [
-        `archive${forcedSuffix(forced)}`,
-        forced ? `left blocked: ${dependents.join(", ")}` : null,
-      ]),
+  const archived = await archiveWhen(context, load, arg, options, null);
+  if (archived === null) {
+    throw TaskError.internal(
+      "An archive without a condition archived nothing.",
     );
-    try {
-      await executeMove(plan);
-    } catch (err) {
-      // The entry must not claim an archive that did not happen.
-      await rollBackLog(logFile, logged);
-      throw err;
-    }
-    await removeEmptyDirs(task.dir, tree.project.tasksDir);
+  }
+  return archived;
+}
 
-    return {
-      id: shown,
-      path: destination,
-      tasks: [task.id, ...descendants.map((child) => child.id)].map(qualify),
-      left_blocked: forced ? dependents : [],
-    };
-  });
+/** Whether a root the batch chose still qualifies, as it is inside the lock. */
+type StillChosen = (task: Task, config: Config) => boolean;
+
+/**
+ * `archiveTask`, for a root the batch chose before it waited for the lock:
+ * `chosen` judges the root again as it is inside the lock, by the
+ * configuration re-read there, and one that no longer qualifies is left as
+ * it is, with nothing written and `null` for an answer.
+ */
+async function archiveWhen(
+  context: CommandContext,
+  load: LoadedTree,
+  arg: string,
+  options: ArchiveOptions,
+  chosen: StillChosen | null,
+): Promise<ArchiveResult | null> {
+  const id = acceptedId(context, load, arg);
+  return withMutation(
+    context,
+    load,
+    async (fresh) => archiveInLock(context, fresh, id, options, chosen),
+    { refreshIndex: (archived) => archived !== null },
+  );
+}
+
+async function archiveInLock(
+  context: CommandContext,
+  fresh: Fresh,
+  id: string,
+  options: ArchiveOptions,
+  chosen: StillChosen | null,
+): Promise<ArchiveResult | null> {
+  const { tree } = fresh;
+  const qualify = qualifierFor(context, fresh.load);
+  const task = acceptedTask(context, fresh.load, id);
+  const shown = qualify(task.id);
+  const status = task.frontmatter.status;
+
+  if (!isResolvedTask(task)) {
+    throw TaskError.conflict(
+      `${shown} is ${status}; only a resolved task is archived. Close it first with \`tasks done\` or \`tasks cancel\`.`,
+      { id: shown, kind: "not-resolved", status },
+    );
+  }
+  if (chosen !== null && !chosen(task, tree.config)) return null;
+
+  const descendants = descendantsOf(tree, task.id);
+  const open = [
+    ...descendants.filter(isOpenTask).map((child) => child.id),
+    // Status unknown: it may be open, so it holds the subtree back.
+    ...malformedDescendantsOf(tree, task.id).map((entry) => entry.id),
+  ]
+    .sort(compareIds)
+    .map(qualify);
+  if (open.length > 0) {
+    throw TaskError.conflict(
+      `${shown} has open descendants: ${open.join(", ")}. Close or move them first.`,
+      { id: shown, kind: "open-descendants", open_descendants: open },
+    );
+  }
+
+  const destination = archivedTaskDir(tree, task.id);
+  // The log entry below creates log.md if the task has none yet.
+  const plan = await planMove(task.dir, destination, shown, [LOG_FILENAME]);
+
+  // Overridable last, so a forced retry cannot run into another refusal.
+  const dependents = await openReferrersOutside(context, fresh.load, task.id);
+  // A manifest that does not parse may hold references nobody can see.
+  if (options.reportUnreadable !== false) {
+    await reportUnreadable(context);
+  }
+  if (dependents.length > 0 && options.force !== true) {
+    const details: DependentsDetails = { id: shown, dependents };
+    throw TaskError.conflict(
+      `${shown} is referenced by ${dependents.join(", ")}; archived, it would leave them blocked for good. Remove those references first, or pass --force to archive it anyway.`,
+      { ...details, kind: "dependents" },
+    );
+  }
+
+  const forced = dependents.length > 0;
+  const logFile = path.join(task.dir, LOG_FILENAME);
+  const logged = await sizeOrNull(logFile);
+  await appendLogEntry(
+    task.dir,
+    logEntryFor(context.identity, fresh.now, [
+      `archive${forcedSuffix(forced)}`,
+      forced ? `left blocked: ${dependents.join(", ")}` : null,
+    ]),
+  );
+  try {
+    await executeMove(plan);
+  } catch (err) {
+    // The entry must not claim an archive that did not happen.
+    await rollBackLog(logFile, logged);
+    throw err;
+  }
+  await removeEmptyDirs(task.dir, tree.project.tasksDir);
+
+  return {
+    id: shown,
+    path: destination,
+    tasks: [task.id, ...descendants.map((child) => child.id)].map(qualify),
+    left_blocked: forced ? dependents : [],
+  };
 }
 
 /* ------------------------------------------------------------------------ */
@@ -734,26 +840,47 @@ export function resolvedRoots(tree: Tree, before: string | null): Task[] {
 }
 
 /**
+ * What a batch takes: the time its roots must be resolved before by
+ * `config`, `null` for every resolved root, `undefined` when the
+ * configuration it is read from says none any more.
+ */
+export type ArchiveThreshold = (config: Config) => string | null | undefined;
+
+/**
  * `archive --resolved-before <when>` and `--all-resolved`: every resolved
- * subtree of the local tree whose root was resolved before `before`, each
- * archived as the single command would, under the lock and with its
+ * subtree of the local tree whose root was resolved before the threshold,
+ * each archived as the single command would, under the lock and with its
  * refusals; a refused root is reported as skipped, never forced. The roots
- * come from the tree as it is now; each archive re-reads it.
+ * come from the tree as it is now; each archive re-reads it, and judges its
+ * root again there: by the threshold the configuration gives inside the
+ * lock, and by when the root is resolved then. One that no longer
+ * qualifies is left alone, as a run started a moment later would leave it.
  */
 export async function archiveResolved(
   context: CommandContext,
-  before: string | null,
+  threshold: ArchiveThreshold,
 ): Promise<ResolvedArchiveJson> {
   await reportUnreadable(context);
   const archived: ArchiveResult[] = [];
   const skipped: SkippedResolvedJson[] = [];
+  const before = threshold(context.projects.local.tree.config);
+  if (before === undefined) return { before: null, archived, skipped };
+  const chosen: StillChosen = (task, config) => {
+    const now = threshold(config);
+    return (
+      now === null || (now !== undefined && task.frontmatter.updated < now)
+    );
+  };
   for (const root of resolvedRoots(context.projects.local.tree, before)) {
     try {
-      archived.push(
-        await archiveTask(context, context.projects.local, root.id, {
-          reportUnreadable: false,
-        }),
+      const done = await archiveWhen(
+        context,
+        context.projects.local,
+        root.id,
+        { reportUnreadable: false },
+        chosen,
       );
+      if (done !== null) archived.push(done);
     } catch (err) {
       const details = isTaskError(err) ? err.details : undefined;
       if (
@@ -912,7 +1039,11 @@ export async function restoreTask(
   return withMutation(context, load, async (fresh) => {
     const { tree } = fresh;
     const qualify = qualifierFor(context, fresh.load);
-    const archived = findArchivedTask(tree, archivePath);
+    const archived = findArchivedTask(
+      tree,
+      archivePath,
+      argumentQualifierFor(context, fresh.load),
+    );
     const id = archived.id;
     const shown = qualify(id);
 
@@ -980,8 +1111,9 @@ export async function purgeArchive(
     const shown = qualify(archivePath);
     const dir = archivedTaskDir(tree, archivePath);
     if (!(await isDirectory(dir))) {
-      throw TaskError.notFound(`Nothing is archived at ${shown}.`, {
-        id: shown,
+      const typed = argumentQualifierFor(context, fresh.load)(archivePath);
+      throw TaskError.notFound(`Nothing is archived at ${typed}.`, {
+        id: typed,
         archived: true,
       });
     }
@@ -1013,13 +1145,23 @@ export async function purgeArchive(
 /* ------------------------------------------------------------------------ */
 
 export interface DeleteOptions {
-  /** Override authorization; the four conditions are never overridden. */
+  /** Override authorization; the conditions are never overridden. */
   force?: boolean;
+  /**
+   * Remove the task alone and leave what lies beneath it: the directory
+   * stays, a group again. Lifts the condition that nothing lies beneath.
+   */
+  keepChildren?: boolean;
 }
 
 export interface DeleteResult {
   id: string;
   deleted: true;
+  /**
+   * With `keepChildren`: the tasks and groups left in place beneath the
+   * removed task, qualified, in tree order; empty when nothing lay there.
+   */
+  kept?: string[];
 }
 
 /**
@@ -1041,6 +1183,12 @@ function isCreationOnly(source: string): boolean {
  * nothing of the tree lies beneath it (no task and no group), and no live
  * task references it. Authorized like a transition. The first condition that
  * fails is the conflict, naming `archive` as the way to remove the task.
+ *
+ * With `keepChildren`, what lies beneath is no obstacle: the task's own
+ * reserved files are removed (the manifest, the log, `design.md`, `plan.md`)
+ * and the directory stays, a group again, with every task in it and every
+ * other file untouched — the way back from a task created over a group by
+ * mistake. The other conditions stand.
  */
 export async function deleteTask(
   context: CommandContext,
@@ -1048,10 +1196,11 @@ export async function deleteTask(
   arg: string,
   options: DeleteOptions = {},
 ): Promise<DeleteResult> {
+  const id = acceptedId(context, load, arg);
   return withMutation(context, load, async (fresh) => {
     const { tree } = fresh;
     const qualify = qualifierFor(context, fresh.load);
-    const task = resolveTaskArg(tree, arg);
+    const task = acceptedTask(context, fresh.load, id);
     const shown = qualify(task.id);
 
     await authorize(tree, task, context.identity, {
@@ -1060,9 +1209,22 @@ export async function deleteTask(
       command: "delete",
     });
 
+    // What a `cancel` of the task would reach: named wherever the refusal
+    // points at `cancel`, so nobody cancels a subtree by following advice.
+    const reach = descendantsOf(tree, task.id)
+      .filter(isOpenTask)
+      .map((child) => qualify(child.id));
+    const cascade =
+      reach.length === 0 ? "" : `, which cancels ${reach.join(", ")} with it`;
+    const archive = `\`tasks archive ${shown}\``;
+    // The way to remove a task that was worked, and whatever lies beneath it.
+    const route = (aside: string) =>
+      isResolvedTask(task)
+        ? archive
+        : `\`tasks cancel ${shown} -m "…"\`${cascade}${aside}, then ${archive}`;
     const instead = isResolvedTask(task)
-      ? `archive it instead: \`tasks archive ${shown}\``
-      : `cancel it and archive it instead: \`tasks cancel ${shown} -m "…"\`, then \`tasks archive ${shown}\``;
+      ? `archive it instead: ${route("")}`
+      : `cancel it and archive it instead: ${route(reach.length === 0 ? "" : " unless they are moved out first")}`;
     const refuse = (reason: string, details: Record<string, unknown>) =>
       TaskError.conflict(
         `${shown} cannot be deleted: ${reason}. Only a task that was never worked is deleted; ${instead}.`,
@@ -1087,12 +1249,16 @@ export async function deleteTask(
     ]
       .sort(compareIds)
       .map(qualify);
-    if (beneath.length > 0) {
-      throw refuse(
-        `${beneath.join(", ")} ${beneath.length === 1 ? "lies" : "lie"} beneath it`,
+    if (beneath.length > 0 && options.keepChildren !== true) {
+      const lie = beneath.length === 1 ? "lies" : "lie";
+      const them = beneath.length === 1 ? "it" : "them";
+      throw TaskError.conflict(
+        `${shown} cannot be deleted: ${beneath.join(", ")} ${lie} beneath it. \`tasks delete ${shown} --keep-children\` removes ${shown} alone and leaves ${them} in place, in a group again; to remove everything, ${route("")}.`,
         {
+          id: shown,
           kind: "descendants",
           descendants: beneath,
+          alternative: "archive",
         },
       );
     }
@@ -1111,6 +1277,22 @@ export async function deleteTask(
           dependents,
         },
       );
+    }
+
+    if (options.keepChildren === true) {
+      // The manifest first: without it the directory is a group, whatever
+      // happens next. Then the other reserved files, which were the task's
+      // alone (a `state.md` was refused above): left behind, a `design.md`
+      // would be taken for the next task created at this path. Nothing else
+      // is the task's to remove, whether or not anything lies beneath: a
+      // file the convention does not name may have been a group's before,
+      // or a person's, and stays. The directory goes when nothing is left.
+      await fs.rm(task.file, { force: true });
+      for (const name of [LOG_FILENAME, DESIGN_FILENAME, PLAN_FILENAME]) {
+        await fs.rm(path.join(task.dir, name), { force: true });
+      }
+      await removeEmptyDirs(task.dir, tree.project.tasksDir);
+      return { id: shown, deleted: true, kept: beneath };
     }
 
     await fs.rm(task.dir, { recursive: true, force: true });

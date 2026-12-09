@@ -41,7 +41,11 @@ function exampleRoster(): Record<string, string | null> {
  */
 export function configTemplate(options: ConfigTemplateOptions = {}): string {
   const prefix = options.live === true ? "" : "# ";
-  const roster = Object.entries(options.actors ?? exampleRoster())
+  const actors = options.actors ?? exampleRoster();
+  // The example owner is a person of the roster above it.
+  const owner =
+    Object.keys(actors).find((actor) => actor !== AGENT_ACTOR) ?? "alice";
+  const roster = Object.entries(actors)
     .map(
       ([actor, description]) =>
         `${prefix}  ${yamlScalar(actor)}:${description === null ? "" : ` ${description}`}`,
@@ -70,11 +74,33 @@ version: 2
 ${prefix}actors:
 ${roster}
 
+# The owners of this tree: people who may write to any task that no live claim
+# protects, whoever it is assigned to. With an owner listed, a person replans
+# what was given to the agent without --force. Listed actors, persons only.
+# owners: [${yamlScalar(owner)}]
+
 # Where the project's documentation lives, by name, as paths relative to this
 # project's root (a path may leave the repository: ../api-docs); an agent
 # brings the listed documentation up to date before done.
 # docs:
 #   engineering: docs/engineering
+
+# The outside events a task may wait for without being handed to anyone: a
+# commit, a merge, a deploy, an answer in chat, a third party's reply. Each
+# event has its rule in one line, or a description with the file the rule is
+# written in and a command of the project that checks it. Declaring the key
+# lets a task wait (tasks pause <task> --until landing --by ${owner}); a CLI
+# older than the key refuses the tree.
+# events:
+#   landing: ${owner} commits and opens the pull request; over when it is merged
+#   answer:
+#     description: ${owner} answers outside the tree; quoted in the message
+#     rule: docs/tasks-rules.md
+
+# The project's own frontmatter keys, beside the ten the convention defines.
+# Once any is listed, validate reports a key outside the list as an error and
+# the listed ones not at all; a task object carries them as custom_fields.
+# custom_fields: [review_ticket, estimate_days]
 
 # Sibling trees by alias, as paths relative to this project's root.
 # projects:
@@ -119,18 +145,40 @@ make changes through the CLI, which enforces the rules below.
 
 ## For an agent starting work
 
+Follow the agent protocol, https://agenttasks.dev/docs/guides/agent-protocol.
+Claude Code gets it from the \`tasks\` skill in \`.claude/skills/tasks/\`, which
+any agent may read too.
+
+Every command runs under your name and one session token. See what your
+environment carries: \`echo "$TASKS_ACTOR $TASKS_SESSION"\`. What it prints, a
+command need not repeat. What it lacks, every command carries as below, since
+a shell variable may not outlive one call:
+
 \`\`\`sh
-tasks mine                                # your claims and your inbox
-tasks resume <task>                       # everything needed to continue one
-tasks ready --json                        # what is free to take, best first
-tasks claim --next --session <token>      # take the first ready task
-tasks state <task> < state.md             # save the resume point
-tasks pause <task> -m "where it stands"   # stop; the resume point stays
-tasks done <task> -m "what was delivered" # finish
+# Your claims and your inbox; then everything needed to continue one.
+TASKS_ACTOR=<name> tasks mine --session <token>
+TASKS_ACTOR=<name> tasks resume <task> --session <token>
+# What is free to take, best first; then take the first ready task.
+TASKS_ACTOR=<name> tasks ready --json --session <token>
+TASKS_ACTOR=<name> tasks claim --next --session <token>
+# Save the resume point. Then stop, and it stays; or finish.
+TASKS_ACTOR=<name> tasks state <task> --session <token> < state.md
+TASKS_ACTOR=<name> tasks pause <task> --session <token> -m "where it stands"
+TASKS_ACTOR=<name> tasks done <task> --session <token> -m "what was delivered"
 \`\`\`
 
-Use one session token for every command of a session (\`--session\`, or
-\`TASKS_SESSION\`), and name yourself with \`TASKS_ACTOR\`.
+\`<name>\` is \`agent\` by convention, or the name the project gives its agent:
+without one you act under the person's name, and nothing tells your work from
+theirs. \`<token>\` is one token for the whole session, made once (\`uuidgen\`):
+a claim belongs to it, and a write to the task with another token, or with
+none, is refused. Without harness hooks that do it for you, run \`tasks mine\`
+when you start, run a \`tasks\` command at least every
+\`session_timeout_minutes\` while you hold a claim, write \`state.md\` before
+each turn ends, and leave through \`pause\`, \`handoff\` or \`done\`.
+
+Use \`--force\` only on a person's explicit instruction, and \`--as\` only on
+that actor's instruction or under their standing delegation; report every
+write made with \`--as\`. Never use either to get past a refusal on your own.
 
 ## Rules the CLI enforces
 
@@ -141,7 +189,7 @@ Use one session token for every command of a session (\`--session\`, or
   done only when its children and \`finishes_after\` tasks are resolved; anything
   missing, archived or unreadable blocks.
 - **Containment.** \`defer\`, \`schedule\` and \`cancel\` reach the whole subtree,
-  and a claimed or assigned task holds everything beneath it.
+  and a claimed, assigned or waiting task holds everything beneath it.
 - **A resume point.** \`pause\` and \`handoff\` need a \`state.md\`; \`release\` is
   for a claim that produced none.
 - **Claims.** A claim is protected while its session is live; an orphaned one
@@ -165,12 +213,17 @@ yours. \`tasks validate\` reports anything inconsistent.
  * Body scaffold for a new task: the definition (Description, Acceptance
  * criteria) apart from inputs received after the start (Notes).
  */
-export function taskBodyTemplate(title: string): string {
+export function taskBodyTemplate(
+  title: string,
+  description: string | null = null,
+): string {
+  // The description, when one is given at creation, under its heading.
+  const text = description === null ? "" : `${description}\n\n`;
   return `# ${title}
 
 ## Description
 
-## Acceptance criteria
+${text}## Acceptance criteria
 
 - [ ]
 

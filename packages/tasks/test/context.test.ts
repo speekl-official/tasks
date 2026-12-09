@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 
 import type { Command } from "commander";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { GlobalOptions } from "../src/context.js";
 import {
@@ -15,11 +15,15 @@ import { Projects } from "../src/core/projects.js";
 import { readSession } from "../src/core/sessions.js";
 import { isTaskError } from "../src/errors.js";
 import type { Sandbox } from "./helpers.js";
-import { treeSandbox } from "./helpers.js";
+import { pinProcessEnv, treeSandbox } from "./helpers.js";
 
 let sandbox: Sandbox;
 
+// These tests open a context themselves, from the process's environment.
+beforeEach(pinProcessEnv);
+
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await sandbox?.cleanup();
 });
 

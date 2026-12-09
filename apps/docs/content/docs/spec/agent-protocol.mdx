@@ -28,10 +28,32 @@ everyone else and may be taken over.
 
 ## Entry
 
-1. Run `mine`. Continue any task claimed by this session; then take, among the orphaned tasks
-   claimed by this actor and the tasks assigned to it, the one with the highest effective priority
+1. Run `mine`, once per tree, as the right actor and session: where the harness ran it at session
+   start ([Harness integration](/docs/spec/harness)), its output is this step for the tree, actor
+   and session that produced it when its rows carry `last_entry` (an older hook's do not, and
+   the agent runs `mine` once in its place), and the agent does not run it again there.
+   Continue any task claimed by this session (its `yours` is `this-session`); then
+   take, among the orphaned tasks claimed by this actor (`orphaned`) and the tasks assigned to it
+   (`inbox`), the one with the highest effective priority
    — at equal priority an orphan before an assigned task — unless a person's instruction names
-   what comes first; only then new work. An orphan is taken over one at a time, only what the agent
+   what comes first: the candidates' last entries (`last_entry` in the JSON of `mine`) are read
+   before the choice, since an instruction
+   given with a transition (an assignment, a handoff) or as a note stands there until the claim,
+   or any later entry, displaces it; the task an instruction names is claimed by id, and input
+   given only in a transition's message is preserved under `## Notes` before the claim, where a
+   note already is; only then new work. A task whose `yours` is `expected` waits for a step of
+   the agent's own ([Waits](/docs/spec/lifecycle#waits)): the agent takes that step as the
+   event's description and rule say, before new work. After the claims and the inbox, and
+   before new work, the agent reads the report of `events check` ([Checks](/docs/spec/cli#checks)):
+   the one the session start printed, where the harness runs it there and its note names the
+   command ([Harness integration](/docs/spec/harness)), or its own run. For a wait whose event
+   has happened it
+   acts as the event's description and rule say: when that finishes the task, it finishes it
+   as any task, documentation first and then `done` naming what landed where; when work
+   remains, it claims the task with the reason. A failed check concludes nothing and is
+   reported to the person; for an event without a check the evidence is a person's word or
+   what the agent observed itself. An orphan is
+   taken over one at a time, only what the agent
    will work on now; a task held by another live session is not the agent's, a claim of unknown
    liveness is reported to the person, never forced, and another actor's orphaned claim is taken
    over only on the person's instruction.
@@ -39,15 +61,23 @@ everyone else and may be taken over.
    restores the hold) and resumed after; new work is claimed with `claim --next` and then resumed,
    or resumed and then claimed by id when the agent chooses among candidates. When a claim
    conflicts, another agent was first: the agent moves on to the next ready task.
-3. For the task at hand, run `resume` and read, in order, `task.md`, `state.md`, `design.md`,
-   `plan.md`, then for each ancestor as far as needed its `task.md`, `design.md` and `plan.md` —
-   an epic's design and plan live on the epic. Do not read `log.md` on entry.
+3. For the task at hand, run `resume`. Its answer carries the definition, `state.md` in full, the
+   gates, the ancestors with the workspace files each has, the children, the documentation
+   locations and the last log entry (`body` and `state` in the JSON, [Task object](/docs/spec/cli#task-object)):
+   what it carried is not read again from the files. Then read `design.md` and `plan.md` where
+   `workspace` lists them, and for each ancestor as far as needed its `task.md`, `design.md` and
+   `plan.md` — an epic's design and plan live on the epic. Do not read `log.md` on entry.
 4. A listed project the commands cannot read — not checked out, a v1 tree — is reported to the
    person once and left alone: migration and checkout are a person's actions.
 
 ## During work
 
-- Never hand-edit frontmatter; every field has a command. Never move a task directory by hand.
+- The frontmatter fields this specification defines change only through the CLI; every field has
+  a command. Never move a task directory by hand.
+- A key of the project's own ([Task file](/docs/spec/task-file#serialization)) is written on the
+  project's instructions: through `set` and `unset` wherever the implementation offers them, as
+  soon as the fact it records (a branch, a pull request) is known; by hand only where they cannot
+  express the value (a list, a mapping, a number).
 - `state.md` is written through `state` wherever the implementation offers it, so the write is
   fenced like a transition; only without that command is the file written directly.
 - A clarification of the statement changes `Description` / `Acceptance criteria`; an input
@@ -55,20 +85,40 @@ everyone else and may be taken over.
   `plan.md`.
 - A follow-up that is not part of the task's deliverable becomes a separate `BACKLOG` task
   **outside** the parent, linking to the context in its body.
-- A step that a person must take — a review, an approval, a deploy — is a `handoff` to that person
+- A step that is taken outside the tree — a person's commit, merge, deploy or answer given
+  elsewhere, a third party's reply — is a wait ([Waits](/docs/spec/lifecycle#waits)) when the
+  tree declares an event that fits it: `pause --until <event> --by <who>`, or `wait` on a task
+  that is not being worked. The event's description and rule say who makes it happen, how it is
+  recognised and what follows. With no fitting event declared, a step that a person must take
+  — a review, an approval, a deploy — is a `handoff` to that person
   when it concerns this task, and a separate task assigned to that person only when other tasks
   must depend on it. The tree's roster (`actors`) says who the people are and how they are named;
   an agent corrects a refused name and never extends the roster on its own initiative.
+- A wait ends only on evidence, and the evidence goes into the message: `unwait` when the event
+  happened or no longer matters, `claim` when work on the task resumes, `done` when what was
+  awaited finishes the task. An agent never ends a wait because it is in the way, and the actor
+  a wait names gets neither a permission nor a prohibition from it.
 - A child is never created for a phase of the task's own work — planning, review, verification:
-  the plan is `plan.md`, the review is a `handoff`. Children are parts of the deliverable
+  the plan is `plan.md`, the review is a `handoff` or a wait. Children are parts of the deliverable
   ([Containment](/docs/spec/containment)).
 - A task with open children is never cancelled, deferred or archived on the agent's own
   initiative; such a decision comes as a person's instruction, quoted in the message.
 - `--as` is used only on an explicit instruction from that actor given in the current session,
-  and the message quotes it. An agent MUST NOT use `--as` to satisfy an assignee rule on its own
-  initiative.
-- **Freshness rule:** every turn in which the work progressed ends with `state.md` updated. The
-  status stays `IN_PROGRESS` between turns.
+  and the message quotes it, or under the standing delegation of the person the agent works for:
+  that person's `git config tasks.actor` names them, and the key that carries their name,
+  `git config tasks.<person>.delegate`, lists the agent's actor. A delegation covers that person
+  alone and the work they asked of the agent; it never makes their tasks the agent's to take and
+  never replaces a force. Beyond these, an agent MUST NOT use `--as` to satisfy an assignee rule
+  on its own initiative.
+- Every write an agent makes with `--as` MUST be reported to the person in the reply that ends
+  the turn — the task, the command and what changed — so the person can review and undo it. The
+  log heads such an entry `<person> via <agent>`. A write that leaves no log entry of its own — a
+  `state` write, an `edit` of a body — MUST be followed by one the agent writes with `--as` too:
+  what the write replaced, in substance, enough to restore it in meaning if not word for word,
+  and the instruction it acted on, quoted, where there was one.
+- **Freshness rule:** every turn in which the work progressed ends with `state.md` updated —
+  rewritten as the short resume point it is ([`state.md`](/docs/spec/workspace#statemd)), not
+  extended by the turn's steps. The status stays `IN_PROGRESS` between turns.
 
 ## Exit
 
@@ -76,7 +126,8 @@ everyone else and may be taken over.
   agent expects to continue in the same conversation, waiting for the person's answer included;
   the session ends with `pause`, `handoff` or `done` when the conversation closes, the harness
   stops the agent, or the task passes to someone. A task that cannot move without a person's
-  decision is handed off to that person with the question; an agent unsure of returning pauses,
+  decision is handed off to that person with the question, or paused into a wait where the tree
+  declares the event; an agent unsure of returning pauses,
   since an agent's pause frees the task and an orphan is what it must avoid.
 - A deliberate end of work on a task is `pause`, `handoff` or `done`, each with a message; the
   message is the history line, and the resume point is `state.md`. An agent MUST NOT end a
@@ -117,8 +168,10 @@ everyone else and may be taken over.
   | being worked | `IN_PROGRESS` | working, live |
   | session ended deliberately, work unfinished | `pause` → `PAUSED` (an agent's pause leaves the task free) | ready · started, first in `ready` |
   | a person stops, meaning to come back | `pause` → `PAUSED` + assignee (a person's pause keeps the task) | waiting for alice; her `unassign` or `handoff` releases it |
-  | session ended without `pause`, or crashed | `IN_PROGRESS` | working, orphaned since T — at once when the harness reported the end, after the timeout otherwise; the same actor's next session takes over |
-  | started, waits for a task — another agent's, a person's, or an external event modelled as a task assigned to whoever observes it | `pause` + `dep add` → `PAUSED` | blocked by X · started |
+  | session ended without `pause`, or crashed | `IN_PROGRESS` | working, orphaned with the age of the last heartbeat (`orphaned 3d`) — at once when the harness reported the end, after the timeout otherwise; the same actor's next session takes over |
+  | started, waits for a task — another agent's or a person's | `pause` + `dep add` → `PAUSED` | blocked by X · started |
+  | a change ready, waits for a person's commit or merge outside the tree | `pause --until landing --by alice` → `PAUSED` + `waits` | pending landing (alice); the agent stays its writer, and ends the wait on evidence |
+  | waits for a third party's answer, started or not | `wait partner-answer`, or `pause --until` | pending partner-answer |
   | started, needs a decision or review | `handoff alice` → `PAUSED` | waiting for alice |
   | started, deferred until after Y | `pause` + `dep add Y` | blocked by Y · started |
   | started, set aside — until the maintainer says, or without a date | `pause`, then `defer` → `BACKLOG` | parked; in nobody's inbox, found by `list --parked`; `schedule` returns it to `PAUSED`, first in `ready` |
@@ -126,5 +179,6 @@ everyone else and may be taken over.
   | finished, awaits confirmation | `handoff alice` → `PAUSED` | waiting for alice; her `done` is the confirmation |
   | an epic whose child is being worked | `TODO` or `PAUSED` | open 2/5 · active |
   | an epic whose plan awaits approval, children already created | `handoff alice` → `PAUSED` + assignee; children `TODO` | waiting for alice; children held by the epic until her `unassign` |
+  | an epic whose plan awaits an approval given outside the CLI | `pause --until answer --by alice`; children `TODO` | pending answer (alice); children held by the epic until `unwait` records the approval |
   | an epic parked with everything under it | `defer` → `BACKLOG`, children `BACKLOG` | parked; children backlog or parked |
 </Callout>
