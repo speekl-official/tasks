@@ -1,7 +1,9 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { HomeLayout } from "fumadocs-ui/layouts/home";
+import { MotionConfig, motion } from "motion/react";
 import {
   ArrowRight,
+  ArrowUpRight,
   Bot,
   Braces,
   ScrollText,
@@ -9,18 +11,29 @@ import {
 } from "lucide-react";
 import type { ReactNode } from "react";
 import { baseOptions } from "@/lib/layout.shared";
-import { packageName, siteUrl, specVersion, standardName } from "@/lib/shared";
 import {
-  Blank,
-  Cmd,
-  Ok,
-  Out,
-  Situation,
-  Status,
-  Terminal,
-} from "@/components/home/terminal";
-import { InstallCommand } from "@/components/home/install-command";
+  appName,
+  gitConfig,
+  packageName,
+  siteUrl,
+  specVersion,
+  standardName,
+} from "@/lib/shared";
 import { AuthorCards } from "@/components/author";
+import { Bento } from "@/components/home/bento";
+import { FileExplorer } from "@/components/home/file-explorer";
+import { Hero } from "@/components/home/hero";
+import { HowItWorks } from "@/components/home/how-it-works";
+import { InstallCommand } from "@/components/home/install-command";
+import {
+  Code,
+  Container,
+  Reveal,
+  SectionHeading,
+  Spotlight,
+  spring,
+} from "@/components/home/motion";
+import { Roles } from "@/components/home/roles";
 
 export const Route = createFileRoute("/")({
   component: Home,
@@ -43,366 +56,124 @@ export const Route = createFileRoute("/")({
 
 function Home() {
   return (
-    // HomeLayout renders the <main> itself, so these are siblings inside it.
-    <HomeLayout {...baseOptions()}>
-      <Hero />
-      <WhatIsIt />
-      <Why />
-      <HowItWorks />
-      <WhereToUse />
-      <OpenFormat />
-      <GetStarted />
-      <Author />
-    </HomeLayout>
+    // "user": springs that move things become fades for anyone who has asked
+    // their system for reduced motion.
+    <MotionConfig reducedMotion="user">
+      {/* HomeLayout renders the <main> itself, so these are siblings inside it. */}
+      <HomeLayout {...baseOptions()} className="landing">
+        <Hero />
+        <WhatIsIt />
+        <Why />
+        <HowItWorksSection />
+        <WhereToUse />
+        <OpenFormat />
+        <GetStarted />
+        <Author />
+        <Footer />
+      </HomeLayout>
+    </MotionConfig>
   );
 }
 
-/* -------------------------------------------------------------------------- */
-
-function Hero() {
+function Section({
+  id,
+  children,
+  className,
+}: {
+  id?: string;
+  children: ReactNode;
+  className?: string;
+}) {
   return (
-    // Fills the viewport below the sticky h-14 navbar. `svh` rather than `vh`
-    // so mobile browser chrome cannot push the content out of view; `min-h`
-    // rather than `h` so a short landscape viewport grows instead of clipping.
-    <section className="relative flex min-h-[calc(100svh-3.5rem)] flex-col justify-center overflow-hidden border-b border-fd-border">
-      <div
-        className="hero-grid pointer-events-none absolute inset-0"
-        aria-hidden
-      />
-      <Container className="relative py-16 text-center">
-        <h1 className="mx-auto max-w-3xl text-4xl font-semibold tracking-tight text-balance sm:text-5xl">
-          A task format for <span className="text-fd-primary">AI agents.</span>
-        </h1>
-        <p className="mx-auto mt-6 max-w-2xl text-lg text-pretty text-fd-muted-foreground">
-          <Code>.tasks</Code> is an open format for tracking work that outlives
-          a single session. Tasks are markdown in your repository, committed
-          alongside the code they describe, with the resume point the next
-          session reads to continue. No server, no account, no network.
-        </p>
-
-        <div className="mt-9 flex flex-col items-center justify-center gap-3 sm:flex-row">
-          <Link
-            to="/docs/$"
-            params={{ _splat: "quickstart" }}
-            className="inline-flex h-11 items-center gap-2 rounded-lg bg-fd-primary px-5 text-sm font-medium text-fd-primary-foreground transition-opacity hover:opacity-90"
-          >
-            Get started
-            <ArrowRight className="size-4" aria-hidden />
-          </Link>
-          <Link
-            to="/docs/$"
-            params={{ _splat: "spec" }}
-            className="inline-flex h-11 items-center gap-2 rounded-lg border border-fd-border px-5 text-sm font-medium transition-colors hover:bg-fd-accent"
-          >
-            <ScrollText className="size-4" aria-hidden />
-            Read the spec
-          </Link>
-        </div>
-
-        <div className="mt-7 flex flex-col items-center gap-3">
-          <span className="text-sm text-fd-muted-foreground">
-            Reference implementation
-          </span>
-          <InstallCommand command="npm i -g @speekl/tasks" />
-        </div>
-      </Container>
+    <section id={id} className={className}>
+      <Container className="py-24 sm:py-32">{children}</Container>
     </section>
   );
 }
 
 /* -------------------------------------------------------------------------- */
 
-const TREE = `.tasks/
-├── config.yml             # version: 2, optional scope and projects
-├── index.md               # Optional: generated overview
-├── auth-rework/           # A task: the directory holds a task.md
-│   ├── task.md            # The manifest
-│   ├── design.md          # Decisions, for whoever continues
-│   ├── token-schema/      # A child task: part of the deliverable
-│   │   ├── task.md
-│   │   ├── state.md       # The resume point
-│   │   └── log.md         # History, appended by the CLI
-│   └── wire-refresh/
-│       └── task.md
-└── .archive/              # Archived tasks; their paths stay reserved`;
-
 function WhatIsIt() {
   return (
-    <Section title={`What is ${standardName}?`}>
-      <Prose>
-        <p>
-          It is a directory of markdown files. Each task is a directory holding
-          a <Code>task.md</Code>: a YAML frontmatter block the tooling owns, and
-          a body you write yourself. Beside it live the files the next session
-          reads — <Code>state.md</Code> says where the work stands.
-        </p>
-        <p>
-          A task&apos;s path is its id, and a task inside another task is a part
-          of its deliverable: the parent is done only when its parts are. Group
-          the rest by directory however you like.
-        </p>
-      </Prose>
-
-      <div className="mt-8 grid gap-4 lg:grid-cols-2">
-        <Terminal title="Directory layout">
-          <Out>{TREE}</Out>
-        </Terminal>
-
-        <Terminal title="auth-rework/token-schema/task.md">
-          <Out dim>---</Out>
-          <Out>
-            <Key>status</Key>
-            {": "}
-            <Status value="PAUSED" />
-          </Out>
-          <Out>
-            <Key>priority</Key>
-            {": high"}
-          </Out>
-          <Out>
-            <Key>depends_on</Key>
-            {": [auth-rework/audit-claims]"}
-          </Out>
-          <Out>
-            <Key>finishes_after</Key>
-            {": []"}
-          </Out>
-          <Out>
-            <Key>assignee</Key>
-            {": alice"}
-          </Out>
-          <Out>
-            <Key>claimed_by</Key>
-            {": null"}
-          </Out>
-          <Out>
-            <Key>claimed_session</Key>
-            {": null"}
-          </Out>
-          <Out dim>---</Out>
-          <Blank />
-          <Out>
-            <span className="text-term-accent"># Design the token schema</span>
-          </Out>
-          <Blank />
-          <Out dim>## Acceptance criteria</Out>
-          <Out dim>- [ ] Refresh tokens are single-use</Out>
-        </Terminal>
+    <Section id="format">
+      <div className="grid items-end gap-8 lg:grid-cols-[1fr_auto]">
+        <SectionHeading
+          eyebrow={`What is ${standardName}`}
+          title="A directory of markdown files. That is the whole format."
+        >
+          <p>
+            Each task is a directory holding a <Code>task.md</Code>: a YAML
+            frontmatter block the tooling owns, and a body you write yourself.
+            Beside it live the files the next session reads. A task&apos;s path
+            is its id, and a task inside another task is a part of its
+            deliverable.
+          </p>
+        </SectionHeading>
+        <Reveal delay={0.1}>
+          <p className="max-w-xs text-sm/6 text-fd-muted-foreground lg:text-right">
+            Pick a file to open it. A person with a text editor can do anything
+            the tooling can — and the tooling can repair what they get wrong.
+          </p>
+        </Reveal>
       </div>
 
-      <p className="mt-6 text-sm text-fd-muted-foreground">
-        A person with a text editor can do anything the tooling can — and the
-        tooling can repair what they get wrong.
-      </p>
+      <Reveal className="mt-12" delay={0.05}>
+        <FileExplorer />
+      </Reveal>
     </Section>
   );
 }
 
-function Key({ children }: { children: ReactNode }) {
-  return <span className="text-term-cyan">{children}</span>;
-}
-
 /* -------------------------------------------------------------------------- */
-
-const BENEFITS = [
-  {
-    title: "One source of truth",
-    body: "Task state is committed with the code it describes, so it branches, merges, and reviews like everything else in the repo.",
-  },
-  {
-    title: "Safe to run in parallel",
-    body: "Every write takes the tree's one lock, and a claim records the session that holds it. Two agents cannot pick up the same task, and a crashed session's claim is taken over, not lost.",
-  },
-  {
-    title: "Resumable by design",
-    body: "Pausing is refused until the task has a state.md, its resume point. The next session reads it first and starts where the last one stopped.",
-  },
-  {
-    title: "Order that means something",
-    body: 'Tasks declare what they wait on, and a parent waits for its parts, so "what can I start right now" is a real answer instead of a guess.',
-  },
-];
 
 function Why() {
   return (
-    <Section title={`Why ${standardName}?`} border>
-      <Prose>
+    <Section id="why" className="section-tint">
+      <SectionHeading
+        eyebrow={`Why ${standardName}`}
+        title="State that survives losing the context."
+      >
         <p>
-          An agent working across sessions needs somewhere to put state that
-          survives losing its context. Left alone, it invents something: a{" "}
+          Left alone, an agent invents somewhere to put it: a{" "}
           <Code>TODO.md</Code>, a checklist buried in a pull request, a plan
-          rewritten from scratch every session.
+          rewritten every session. None of that survives a second agent working
+          in parallel, says what is ready to start, or tells the next session
+          where the work stopped. A shared format does all three.
         </p>
-        <p>
-          None of that survives a second agent working in parallel, none of it
-          says what is actually ready to start, and none of it tells the next
-          session where the work stopped. A shared format gives you:
-        </p>
-      </Prose>
+      </SectionHeading>
 
-      <ul className="mt-8 grid gap-px overflow-hidden rounded-xl border border-fd-border bg-fd-border sm:grid-cols-2 lg:grid-cols-4">
-        {BENEFITS.map((benefit) => (
-          <li key={benefit.title} className="bg-fd-background p-6">
-            <h3 className="text-base font-semibold">{benefit.title}</h3>
-            <p className="mt-2 text-sm/6 text-fd-muted-foreground">
-              {benefit.body}
-            </p>
-          </li>
-        ))}
-      </ul>
+      <div className="mt-14">
+        <Bento />
+      </div>
     </Section>
   );
 }
 
 /* -------------------------------------------------------------------------- */
 
-const STAGES = [
-  {
-    title: "Describe the work",
-    body: (
-      <>
-        Create a task at a path and say what it waits on. A task inside another
-        task is a part of it; the directories on the way are created for you.
-      </>
-    ),
-  },
-  {
-    title: "Claim it",
-    body: (
-      <>
-        A claim records who took the task and in which session, and fails if the
-        task is blocked or another live session has it. Claim before working,
-        not after.
-      </>
-    ),
-  },
-  {
-    title: "Leave a resume point",
-    body: (
-      <>
-        Before stopping, write <Code>state.md</Code>: done, verified, open,
-        next. Pausing without one is refused, so the next session starts where
-        this one stopped.
-      </>
-    ),
-  },
-  {
-    title: "Finish it",
-    body: (
-      <>
-        A parent is done only when its parts are, and completing a task unblocks
-        whatever was waiting on it, so the next <Code>ready</Code> answer is
-        different.
-      </>
-    ),
-  },
-];
-
-function HowItWorks() {
+function HowItWorksSection() {
   return (
-    <Section title={`How does ${standardName} work?`} border>
-      <Prose>
+    <Section id="how">
+      <SectionHeading
+        eyebrow="How it works"
+        title="Two questions, answered the same way by every tool."
+      >
         <p>
-          Every tool that implements the format answers two questions the same
-          way: <strong>what can be worked on right now</strong>, and{" "}
-          <strong>what must the next session read to continue?</strong> A task
-          is ready when it is free, everything it depends on is done, and
+          <strong className="font-medium text-fd-foreground">
+            What can be worked on right now
+          </strong>
+          , and{" "}
+          <strong className="font-medium text-fd-foreground">
+            what must the next session read to continue?
+          </strong>{" "}
+          A task is ready when it is free, everything it depends on is done, and
           nothing above it is still being planned. Every write happens under one
           lock per tree, so two agents never both win.
         </p>
-      </Prose>
+      </SectionHeading>
 
-      <div className="mt-8 grid items-start gap-10 lg:grid-cols-2">
-        <ol className="space-y-6">
-          {STAGES.map((stage, i) => (
-            <li key={stage.title} className="flex gap-4">
-              <span
-                className="flex size-7 shrink-0 items-center justify-center rounded-full border border-fd-border font-mono text-xs font-medium text-fd-primary"
-                aria-hidden
-              >
-                {i + 1}
-              </span>
-              <div>
-                <h3 className="text-base font-semibold">{stage.title}</h3>
-                <p className="mt-1 text-sm/6 text-fd-muted-foreground">
-                  {stage.body}
-                </p>
-              </div>
-            </li>
-          ))}
-        </ol>
-
-        <Terminal>
-          <Cmd>tasks new auth-rework/wire-refresh &quot;Wire refresh&quot;</Cmd>
-          <Ok>
-            {"new "}
-            <span className="font-bold">auth-rework/wire-refresh</span>
-          </Ok>
-          <Cmd>tasks dep add wire-refresh token-schema</Cmd>
-          <Ok>
-            {"dep add "}
-            <span className="font-bold">auth-rework/wire-refresh</span>
-            {": auth-rework/token-schema"}
-          </Ok>
-          <Blank />
-          <Cmd>tasks ready</Cmd>
-          <Out dim>
-            {" ID                         SITUATION   LABELS    TITLE"}
-          </Out>
-          <Out>
-            {" auth-rework/token-schema   "}
-            <Situation value="ready" />
-            {"       "}
-            <span className="text-term-dim">started</span>
-            {"   Design the token schema"}
-          </Out>
-          <Blank />
-          <Out dim>{"# wire-refresh is blocked, so it is not listed"}</Out>
-          <Blank />
-          <Cmd>tasks claim token-schema --session s1</Cmd>
-          <Ok>
-            {"claim "}
-            <span className="font-bold">auth-rework/token-schema</span>
-            {": "}
-            <Status value="PAUSED" />
-            {" → "}
-            <Status value="IN_PROGRESS" />
-          </Ok>
-          <Cmd>
-            tasks pause token-schema --session s1 -m &quot;Lifetime open&quot;
-          </Cmd>
-          <Ok>
-            {"pause "}
-            <span className="font-bold">auth-rework/token-schema</span>
-            {": "}
-            <Status value="IN_PROGRESS" />
-            {" → "}
-            <Status value="PAUSED" />
-          </Ok>
-          <Out dim>{"# state.md tells the next session where it stopped"}</Out>
-          <Blank />
-          <Cmd>tasks claim --next --session s2</Cmd>
-          <Ok>
-            {"claim "}
-            <span className="font-bold">auth-rework/token-schema</span>
-            {": "}
-            <Status value="PAUSED" />
-            {" → "}
-            <Status value="IN_PROGRESS" />
-          </Ok>
-          <Cmd>
-            tasks done token-schema --session s2 -m &quot;Schema agreed&quot;
-          </Cmd>
-          <Ok>
-            {"done "}
-            <span className="font-bold">auth-rework/token-schema</span>
-            {": "}
-            <Status value="IN_PROGRESS" />
-            {" → "}
-            <Status value="DONE" />
-          </Ok>
-          <Out dim>{"# wire-refresh is now ready"}</Out>
-        </Terminal>
+      <div className="mt-16">
+        <HowItWorks />
       </div>
     </Section>
   );
@@ -430,24 +201,38 @@ const CONSUMERS = [
 
 function WhereToUse() {
   return (
-    <Section title={`Where can you use ${standardName}?`} border>
-      <Prose>
+    <Section id="where" className="section-tint">
+      <SectionHeading
+        eyebrow={`Where to use ${standardName}`}
+        title="Anything that can read a directory can read a task tree."
+      >
         <p>
           The format is the interface, so nothing is obliged to shell out to a
-          particular tool. Anything that can read a directory can read a task
-          tree.
+          particular tool.
         </p>
-      </Prose>
+      </SectionHeading>
 
-      <div className="mt-8 grid gap-px overflow-hidden rounded-xl border border-fd-border bg-fd-border sm:grid-cols-3">
-        {CONSUMERS.map((consumer) => (
-          <div key={consumer.title} className="bg-fd-background p-6">
-            <consumer.icon className="size-5 text-fd-primary" aria-hidden />
-            <h3 className="mt-4 text-base font-semibold">{consumer.title}</h3>
-            <p className="mt-2 text-sm/6 text-fd-muted-foreground">
-              {consumer.body}
-            </p>
-          </div>
+      <div className="mt-14 grid gap-4 md:grid-cols-3">
+        {CONSUMERS.map((consumer, i) => (
+          <motion.div
+            key={consumer.title}
+            initial={{ opacity: 0, y: 24 }}
+            whileInView={{ opacity: 1, y: 0 }}
+            viewport={{ once: true, margin: "0px 0px -60px 0px" }}
+            transition={{ ...spring, delay: i * 0.08 }}
+          >
+            <Spotlight className="group h-full rounded-3xl border border-fd-border bg-fd-card p-7 transition-transform duration-300 hover:-translate-y-1">
+              <span className="relative flex size-11 items-center justify-center rounded-xl border border-fd-border bg-gradient-to-b from-fd-background to-fd-muted shadow-sm">
+                <consumer.icon className="size-5 text-fd-primary" aria-hidden />
+              </span>
+              <h3 className="relative mt-6 text-lg font-semibold tracking-tight">
+                {consumer.title}
+              </h3>
+              <p className="relative mt-2 text-[15px]/7 text-fd-muted-foreground">
+                {consumer.body}
+              </p>
+            </Spotlight>
+          </motion.div>
         ))}
       </div>
     </Section>
@@ -455,149 +240,155 @@ function WhereToUse() {
 }
 
 /* -------------------------------------------------------------------------- */
-
-const ROLES = [
-  ["Reader", "Parses a tree and answers questions about it. Never writes."],
-  ["Writer", "Creates and modifies tasks, preserving every invariant."],
-  ["Manager", "Writer, plus claims, sessions, validation, and archival."],
-  [
-    "Agent",
-    "Works tasks for an actor: a session token on every command, a resume point before it leaves.",
-  ],
-];
 
 function OpenFormat() {
   return (
-    <Section title="An open format" border>
-      <div className="grid items-start gap-10 lg:grid-cols-2">
-        <Prose>
-          <p>
-            The specification is written independently of any tool and versioned
-            on its own. <Code>{standardName}</Code> {specVersion} is current.
-          </p>
-          <p>
-            An implementation states which role it fills, so you know what it
-            can be trusted to do. Where the spec and an implementation disagree,
-            that is a bug in one of them.
-          </p>
-        </Prose>
+    <Section id="open">
+      <SectionHeading
+        eyebrow="An open format"
+        title="Written apart from any tool. Versioned on its own."
+      >
+        <p>
+          <Code>{standardName}</Code> {specVersion} is current. An
+          implementation states which role it fills, so you know what it can be
+          trusted to do. Where the spec and an implementation disagree, that is
+          a bug in one of them.
+        </p>
+      </SectionHeading>
 
-        <dl className="divide-y divide-fd-border border-y border-fd-border">
-          {ROLES.map(([role, meaning]) => (
-            <div key={role} className="flex gap-4 py-3">
-              <dt className="w-20 shrink-0 font-mono text-sm font-medium text-fd-primary">
-                {role}
-              </dt>
-              <dd className="text-sm/6 text-fd-muted-foreground">{meaning}</dd>
-            </div>
-          ))}
-        </dl>
-      </div>
+      <Reveal className="mt-14">
+        <Roles />
+      </Reveal>
     </Section>
   );
 }
 
 /* -------------------------------------------------------------------------- */
-
-const NEXT = [
-  {
-    title: "Quick start",
-    body: "Set up a project and work your first task.",
-    splat: "quickstart",
-  },
-  {
-    title: "Specification",
-    body: `The complete format definition for ${standardName} ${specVersion}.`,
-    splat: "spec",
-  },
-];
 
 function GetStarted() {
   return (
-    <Section title={`Get started with ${standardName}`} border>
-      <div className="grid gap-4 sm:grid-cols-2">
-        {NEXT.map((item) => (
+    <section className="relative isolate overflow-hidden">
+      <div
+        className="cta-glow pointer-events-none absolute inset-0 -z-10"
+        aria-hidden
+      />
+      <Container className="py-28 text-center sm:py-36">
+        <Reveal>
+          <p className="font-mono text-xs font-medium tracking-wide text-fd-primary uppercase">
+            Get started
+          </p>
+          <h2 className="mx-auto mt-5 max-w-3xl text-5xl/[1] font-semibold tracking-[-0.045em] text-balance sm:text-7xl/[0.95]">
+            Give the next session{" "}
+            <span className="text-gradient">somewhere to start.</span>
+          </h2>
+          <p className="mx-auto mt-6 max-w-xl text-lg/8 text-pretty text-fd-muted-foreground">
+            Install the reference implementation and work your first task, or
+            read the complete definition of {standardName} {specVersion}.
+          </p>
+        </Reveal>
+
+        <Reveal
+          delay={0.1}
+          className="mt-10 flex flex-col items-center justify-center gap-3 sm:flex-row"
+        >
           <Link
-            key={item.splat}
             to="/docs/$"
-            params={{ _splat: item.splat }}
-            className="group rounded-xl border border-fd-border bg-fd-card p-6 transition-colors hover:bg-fd-accent"
+            params={{ _splat: "quickstart" }}
+            className="group inline-flex h-12 items-center gap-2 rounded-full bg-fd-foreground px-6 text-[15px] font-medium text-fd-background shadow-lg shadow-black/10 transition-[transform,opacity] duration-100 hover:opacity-90 active:scale-[0.97]"
           >
-            <h3 className="flex items-center gap-2 text-base font-semibold">
-              {item.title}
-              <ArrowRight
-                className="size-4 text-fd-primary transition-transform group-hover:translate-x-0.5"
-                aria-hidden
-              />
-            </h3>
-            <p className="mt-2 text-sm/6 text-fd-muted-foreground">
-              {item.body}
-            </p>
+            Quick start
+            <ArrowRight
+              className="size-4 transition-transform group-hover:translate-x-0.5"
+              aria-hidden
+            />
           </Link>
-        ))}
-      </div>
-    </Section>
-  );
-}
+          <Link
+            to="/docs/$"
+            params={{ _splat: "spec" }}
+            className="inline-flex h-12 items-center gap-2 rounded-full border border-fd-border bg-fd-background/60 px-6 text-[15px] font-medium backdrop-blur-md transition-[transform,background-color] duration-100 hover:bg-fd-accent active:scale-[0.97]"
+          >
+            <ScrollText className="size-4" aria-hidden />
+            Specification
+          </Link>
+        </Reveal>
 
-function Author() {
-  return (
-    <Section title="Who builds it" border>
-      <AuthorCards className="mt-8" />
-    </Section>
-  );
-}
-
-/* -------------------------------------------------------------------------- */
-
-function Container({
-  children,
-  className,
-}: {
-  children: ReactNode;
-  className?: string;
-}) {
-  return (
-    <div className={`mx-auto w-full max-w-6xl px-4 sm:px-6 ${className ?? ""}`}>
-      {children}
-    </div>
-  );
-}
-
-function Section({
-  title,
-  border,
-  children,
-}: {
-  title: string;
-  border?: boolean;
-  children: ReactNode;
-}) {
-  return (
-    <section className={border ? "border-t border-fd-border" : undefined}>
-      <Container className="py-16 sm:py-20">
-        <h2 className="text-2xl font-semibold tracking-tight text-balance sm:text-3xl">
-          {title}
-        </h2>
-        {children}
+        <Reveal delay={0.2} className="mt-8 flex justify-center">
+          <InstallCommand command="npm i -g @speekl/tasks" />
+        </Reveal>
       </Container>
     </section>
   );
 }
 
-/** Body copy under a section heading. */
-function Prose({ children }: { children: ReactNode }) {
+function Author() {
   return (
-    <div className="mt-4 max-w-3xl space-y-4 text-base/7 text-fd-muted-foreground">
-      {children}
-    </div>
+    <Section id="authors">
+      <SectionHeading title="Maintainers" />
+      <Reveal className="mt-12">
+        <AuthorCards />
+      </Reveal>
+    </Section>
   );
 }
 
-function Code({ children }: { children: ReactNode }) {
+/* -------------------------------------------------------------------------- */
+
+function Footer() {
+  const links = [
+    { label: "Quick start", to: "quickstart" },
+    { label: "Specification", to: "spec" },
+  ];
+  const external = [
+    { label: "npm", href: `https://www.npmjs.com/package/${packageName}` },
+    {
+      label: "GitHub",
+      href: `https://github.com/${gitConfig.user}/${gitConfig.repo}`,
+    },
+  ];
+
   return (
-    <code className="rounded border border-fd-border bg-fd-muted px-1 py-0.5 font-mono text-[0.85em] text-fd-foreground">
-      {children}
-    </code>
+    <footer className="border-t border-fd-border">
+      <Container className="flex flex-col gap-6 py-10 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <p className="inline-flex items-baseline gap-1.5 font-mono text-[15px] tracking-tight">
+            <span className="text-fd-primary" aria-hidden>
+              $
+            </span>
+            <span className="font-semibold">{appName}</span>
+          </p>
+          <p className="mt-1 text-sm text-fd-muted-foreground">
+            An open format for agent task state.
+          </p>
+        </div>
+        <nav aria-label="Footer">
+          <ul className="flex flex-wrap gap-x-6 gap-y-2 text-sm text-fd-muted-foreground">
+            {links.map((link) => (
+              <li key={link.label}>
+                <Link
+                  to="/docs/$"
+                  params={{ _splat: link.to }}
+                  className="transition-colors hover:text-fd-foreground"
+                >
+                  {link.label}
+                </Link>
+              </li>
+            ))}
+            {external.map((link) => (
+              <li key={link.label}>
+                <a
+                  href={link.href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-0.5 transition-colors hover:text-fd-foreground"
+                >
+                  {link.label}
+                  <ArrowUpRight className="size-3.5" aria-hidden />
+                </a>
+              </li>
+            ))}
+          </ul>
+        </nav>
+      </Container>
+    </footer>
   );
 }

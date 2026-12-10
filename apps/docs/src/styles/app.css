@@ -1,6 +1,8 @@
-@import 'tailwindcss';
-@import 'fumadocs-ui/css/neutral.css';
-@import 'fumadocs-ui/css/preset.css';
+@import "tailwindcss";
+@import "fumadocs-ui/css/neutral.css";
+@import "fumadocs-ui/css/preset.css";
+/* Inter with its optical-size axis: display cuts at headline sizes, text cuts below. */
+@import "@fontsource-variable/inter/opsz.css";
 
 /*
  * Amber on a warm neutral base. The greys carry a little hue (~30deg) so the
@@ -34,6 +36,7 @@
   --color-status-pending: hsl(28, 8%, 55%);
   --color-status-progress: hsl(38, 92%, 50%);
   --color-status-done: hsl(150, 62%, 40%);
+  --color-status-ready: hsl(190, 75%, 34%);
 }
 
 .dark {
@@ -56,6 +59,7 @@
   --color-status-pending: hsl(28, 8%, 58%);
   --color-status-progress: hsl(38, 92%, 58%);
   --color-status-done: hsl(150, 55%, 55%);
+  --color-status-ready: hsl(190, 70%, 60%);
 }
 
 html {
@@ -67,13 +71,200 @@ html > body[data-scroll-locked] {
   --removed-body-scroll-bar-size: 0px !important;
 }
 
+/* -- Landing page ---------------------------------------------------------- */
+
+.landing {
+  font-family: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
+  font-optical-sizing: auto;
+  font-feature-settings: "cv11", "ss01";
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
 /* Faint grid behind the hero, fading out before it reaches the content below. */
 .hero-grid {
   background-image:
     linear-gradient(to right, var(--color-fd-border) 1px, transparent 1px),
     linear-gradient(to bottom, var(--color-fd-border) 1px, transparent 1px);
-  background-size: 56px 56px;
-  mask-image: radial-gradient(ellipse 80% 60% at 50% 0%, #000 20%, transparent 75%);
+  background-size: 64px 64px;
+  mask-image: radial-gradient(
+    ellipse 70% 55% at 50% 0%,
+    #000 15%,
+    transparent 70%
+  );
+  opacity: 0.7;
+}
+
+/*
+ * Warm light pooling above the headline. Two layers drift slowly; a 24s cycle
+ * is far below the ~0.2 Hz band that bothers vestibular systems, and it stops
+ * entirely for reduced motion.
+ */
+.hero-glow {
+  background:
+    radial-gradient(
+      closest-side,
+      color-mix(in oklab, var(--color-fd-primary) 38%, transparent),
+      transparent
+    ),
+    radial-gradient(
+      closest-side at 70% 60%,
+      hsl(12 90% 60% / 0.22),
+      transparent
+    );
+  transform: translateX(-50%);
+  filter: blur(60px);
+  opacity: 0.75;
+  animation: glow-drift 24s ease-in-out infinite alternate;
+}
+.dark .hero-glow {
+  opacity: 0.5;
+}
+
+@keyframes glow-drift {
+  from {
+    transform: translateX(-50%) translateY(0) scale(1);
+  }
+  to {
+    transform: translateX(-46%) translateY(2rem) scale(1.08);
+  }
+}
+
+.cta-glow {
+  background: radial-gradient(
+    ellipse 45% 45% at 50% 62%,
+    color-mix(in oklab, var(--color-fd-primary) 22%, transparent),
+    transparent 100%
+  );
+}
+.cta-glow::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(to right, var(--color-fd-border) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--color-fd-border) 1px, transparent 1px);
+  background-size: 64px 64px;
+  mask-image: radial-gradient(
+    ellipse 50% 50% at 50% 60%,
+    #000 10%,
+    transparent 70%
+  );
+  opacity: 0.6;
+}
+
+/* Brand gradient for display type. Falls back to the primary colour. */
+.text-gradient {
+  color: var(--color-fd-primary);
+  background-image: linear-gradient(
+    100deg,
+    hsl(36 96% 44%),
+    hsl(18 92% 50%) 55%,
+    hsl(38 95% 46%)
+  );
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+.dark .text-gradient {
+  background-image: linear-gradient(
+    100deg,
+    hsl(42 96% 64%),
+    hsl(22 95% 62%) 55%,
+    hsl(44 96% 68%)
+  );
+}
+
+/* Alternate sections sit on a barely different surface, divided by hairlines. */
+.section-tint {
+  background: color-mix(
+    in oklab,
+    var(--color-fd-muted) 55%,
+    var(--color-fd-background)
+  );
+  border-block: 1px solid var(--color-fd-border);
+}
+
+/*
+ * A 1px gradient border for the product windows: brighter along the top edge,
+ * like light catching the material.
+ */
+.demo-frame {
+  background: linear-gradient(
+    180deg,
+    hsl(30 20% 100% / 0.28),
+    hsl(30 20% 100% / 0.06) 40%,
+    hsl(30 20% 100% / 0.04)
+  );
+  box-shadow:
+    0 0 0 1px hsl(24 10% 10% / 0.08),
+    0 30px 80px -20px hsl(24 30% 10% / 0.35);
+}
+
+/* Typing caret for the demo terminal. */
+.caret {
+  display: inline-block;
+  width: 0.55em;
+  height: 1.15em;
+  margin-left: 1px;
+  vertical-align: text-bottom;
+  background: var(--color-term-accent);
+  animation: caret-blink 1.1s steps(1) infinite;
+}
+@keyframes caret-blink {
+  50% {
+    opacity: 0;
+  }
+}
+
+/* Dotted floor for the bento scenes. */
+.tile-dots {
+  background-image: radial-gradient(
+    var(--color-fd-border) 1px,
+    transparent 1px
+  );
+  background-size: 16px 16px;
+  mask-image: radial-gradient(
+    ellipse 70% 70% at 50% 50%,
+    #000 30%,
+    transparent 80%
+  );
+}
+
+/* A light that follows the pointer across a card; set by <Spotlight>. */
+.spotlight::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: radial-gradient(
+    420px circle at var(--mx, 50%) var(--my, 0%),
+    color-mix(in oklab, var(--color-fd-primary) 10%, transparent),
+    transparent 45%
+  );
+  opacity: 0;
+  transition: opacity 300ms ease;
+}
+@media (hover: hover) {
+  .spotlight:hover::before {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hero-glow,
+  .caret {
+    animation: none;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .landing [class*="backdrop-blur"] {
+    backdrop-filter: none;
+    background-color: var(--color-fd-background);
+  }
 }
 
 /* Status pills reuse the same three colors everywhere they appear. */

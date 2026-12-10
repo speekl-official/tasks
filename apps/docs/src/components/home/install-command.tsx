@@ -34,7 +34,7 @@ export function InstallCommand({
       }}
       aria-label={`Copy "${command}" to clipboard`}
       className={cn(
-        "group inline-flex h-11 items-center gap-3 rounded-lg border border-fd-border bg-fd-card px-4 font-mono text-sm text-fd-foreground transition-colors hover:bg-fd-accent",
+        "group inline-flex h-11 items-center gap-3 rounded-full border border-fd-border bg-fd-card/70 px-5 font-mono text-sm text-fd-foreground shadow-sm backdrop-blur-md transition-[transform,background-color] duration-100 hover:bg-fd-accent active:scale-[0.98]",
         className,
       )}
     >
