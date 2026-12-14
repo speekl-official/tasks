@@ -1,21 +1,20 @@
 import type { BaseLayoutProps } from "fumadocs-ui/layouts/shared";
 import { appName, gitConfig, packageName } from "./shared";
 
-export function baseOptions(): BaseLayoutProps {
+export function baseOptions(layout: "home" | "docs" = "home"): BaseLayoutProps {
+  // Home needs these links in both the header and the mobile menu.
+  // The docs sidebar already lists both destinations in its page tree.
+  const on = layout === "docs" ? "nav" : undefined;
   return {
     nav: {
       title: <Wordmark />,
       transparentMode: "top",
     },
     links: [
-      // `on: "nav"` keeps these in the home page header only. The docs sidebar
-      // renders menu items above the page tree, where "Docs" and "Spec" would
-      // just duplicate the tree sitting directly beneath them.
-      //
       // `active: "none"` because /docs/spec is nested under /docs — any
       // url-based rule marks both as current at once.
-      { text: "Docs", url: "/docs", active: "none", on: "nav" },
-      { text: "Spec", url: "/docs/spec", active: "none", on: "nav" },
+      { text: "Docs", url: "/docs", active: "none", on },
+      { text: "Spec", url: "/docs/spec", active: "none", on },
       {
         text: "npm",
         url: `https://www.npmjs.com/package/${packageName}`,

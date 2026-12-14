@@ -160,7 +160,7 @@ export function HowItWorks() {
   });
 
   return (
-    <div className="grid gap-10 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)] lg:gap-16">
+    <div className="grid grid-cols-1 gap-10 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)] lg:gap-16">
       <ol ref={listRef} className="relative">
         <span
           className="absolute top-2 bottom-2 left-[15px] hidden w-px bg-fd-border lg:block"
@@ -204,7 +204,7 @@ export function HowItWorks() {
               </motion.span>
               <motion.div
                 className="min-w-0 flex-1"
-                animate={{ opacity: active === i ? 1 : 0.4 }}
+                animate={{ opacity: active === i ? 1 : 0.8 }}
                 transition={spring}
               >
                 <h3 className="text-2xl font-semibold tracking-[-0.02em]">

@@ -12,7 +12,7 @@ import { Spotlight, spring, springSnappy } from "./motion";
  */
 export function Bento() {
   return (
-    <div className="grid gap-4 lg:grid-cols-6">
+    <div className="grid grid-cols-1 gap-4 lg:grid-cols-6">
       <Tile
         className="lg:col-span-2"
         title="One source of truth"
@@ -74,7 +74,7 @@ function Tile({
     >
       <Spotlight className="flex h-full flex-col overflow-hidden rounded-3xl border border-fd-border bg-fd-card">
         <div
-          className="relative flex h-64 items-center justify-center overflow-hidden border-b border-fd-border bg-fd-muted/40 px-6"
+          className="relative flex h-64 items-center justify-center overflow-hidden border-b border-fd-border bg-fd-muted/40 px-3 sm:px-6"
           aria-hidden
         >
           <div className="tile-dots absolute inset-0" />
@@ -171,7 +171,7 @@ function ParallelScene() {
   return (
     <div
       ref={ref}
-      className="grid w-full max-w-xl grid-cols-[1fr_auto_1fr] items-center gap-4 sm:gap-6"
+      className="grid w-full max-w-xl grid-cols-[auto_auto_minmax(0,1fr)] items-center gap-3 sm:grid-cols-[1fr_auto_1fr] sm:gap-6"
     >
       <div className="space-y-3">
         <Agent name="s1" active={stage >= 1} />
@@ -217,7 +217,9 @@ function Agent({ name, active }: { name: string; active: boolean }) {
         )}
       />
       <span className="truncate">
-        <span className="text-fd-muted-foreground">claim --next</span>{" "}
+        <span className="hidden text-fd-muted-foreground sm:inline">
+          claim --next
+        </span>{" "}
         <span className="hidden sm:inline">--session </span>
         {name}
       </span>
@@ -250,7 +252,10 @@ function Claim({
         animate={{ opacity: claimed ? 1 : 0.55 }}
       >
         {claimed ? (
-          <span className="status-progress">IN_PROGRESS · {owner}</span>
+          <span className="status-progress">
+            <span className="hidden sm:inline">IN_PROGRESS · </span>
+            {owner}
+          </span>
         ) : (
           <span className="text-status-ready">ready</span>
         )}

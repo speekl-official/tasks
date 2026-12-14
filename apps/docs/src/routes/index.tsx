@@ -86,7 +86,7 @@ function Section({
 }) {
   return (
     <section id={id} className={className}>
-      <Container className="py-24 sm:py-32">{children}</Container>
+      <Container className="py-16 sm:py-24">{children}</Container>
     </section>
   );
 }
@@ -97,10 +97,7 @@ function WhatIsIt() {
   return (
     <Section id="format">
       <div className="grid items-end gap-8 lg:grid-cols-[1fr_auto]">
-        <SectionHeading
-          eyebrow={`What is ${standardName}`}
-          title="A directory of markdown files. That is the whole format."
-        >
+        <SectionHeading title="A directory of markdown files. That is the whole format.">
           <p>
             Each task is a directory holding a <Code>task.md</Code>: a YAML
             frontmatter block the tooling owns, and a body you write yourself.
@@ -129,10 +126,7 @@ function WhatIsIt() {
 function Why() {
   return (
     <Section id="why" className="section-tint">
-      <SectionHeading
-        eyebrow={`Why ${standardName}`}
-        title="State that survives losing the context."
-      >
+      <SectionHeading title="State that survives losing the context.">
         <p>
           Left alone, an agent invents somewhere to put it: a{" "}
           <Code>TODO.md</Code>, a checklist buried in a pull request, a plan
@@ -142,7 +136,7 @@ function Why() {
         </p>
       </SectionHeading>
 
-      <div className="mt-14">
+      <div className="mt-10 sm:mt-12">
         <Bento />
       </div>
     </Section>
@@ -154,10 +148,7 @@ function Why() {
 function HowItWorksSection() {
   return (
     <Section id="how">
-      <SectionHeading
-        eyebrow="How it works"
-        title="Two questions, answered the same way by every tool."
-      >
+      <SectionHeading title="Two questions, answered the same way by every tool.">
         <p>
           <strong className="font-medium text-fd-foreground">
             What can be worked on right now
@@ -172,7 +163,7 @@ function HowItWorksSection() {
         </p>
       </SectionHeading>
 
-      <div className="mt-16">
+      <div className="mt-10 sm:mt-14">
         <HowItWorks />
       </div>
     </Section>
@@ -202,17 +193,14 @@ const CONSUMERS = [
 function WhereToUse() {
   return (
     <Section id="where" className="section-tint">
-      <SectionHeading
-        eyebrow={`Where to use ${standardName}`}
-        title="Anything that can read a directory can read a task tree."
-      >
+      <SectionHeading title="Anything that can read a directory can read a task tree.">
         <p>
           The format is the interface, so nothing is obliged to shell out to a
           particular tool.
         </p>
       </SectionHeading>
 
-      <div className="mt-14 grid gap-4 md:grid-cols-3">
+      <div className="mt-10 sm:mt-12 grid gap-4 md:grid-cols-3">
         {CONSUMERS.map((consumer, i) => (
           <motion.div
             key={consumer.title}
@@ -244,10 +232,7 @@ function WhereToUse() {
 function OpenFormat() {
   return (
     <Section id="open">
-      <SectionHeading
-        eyebrow="An open format"
-        title="Written apart from any tool. Versioned on its own."
-      >
+      <SectionHeading title="Written apart from any tool. Versioned on its own.">
         <p>
           <Code>{standardName}</Code> {specVersion} is current. An
           implementation states which role it fills, so you know what it can be
@@ -256,7 +241,7 @@ function OpenFormat() {
         </p>
       </SectionHeading>
 
-      <Reveal className="mt-14">
+      <Reveal className="mt-10 sm:mt-12">
         <Roles />
       </Reveal>
     </Section>
@@ -272,12 +257,9 @@ function GetStarted() {
         className="cta-glow pointer-events-none absolute inset-0 -z-10"
         aria-hidden
       />
-      <Container className="py-28 text-center sm:py-36">
+      <Container className="py-20 text-center sm:py-28">
         <Reveal>
-          <p className="font-mono text-xs font-medium tracking-wide text-fd-primary uppercase">
-            Get started
-          </p>
-          <h2 className="mx-auto mt-5 max-w-3xl text-5xl/[1] font-semibold tracking-[-0.045em] text-balance sm:text-7xl/[0.95]">
+          <h2 className="mx-auto max-w-3xl text-[clamp(2.4rem,10vw,3rem)]/[1.06] font-semibold tracking-[-0.035em] text-balance sm:text-7xl/[1.02]">
             Give the next session{" "}
             <span className="text-gradient">somewhere to start.</span>
           </h2>

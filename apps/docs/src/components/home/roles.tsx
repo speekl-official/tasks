@@ -67,11 +67,11 @@ export function Roles() {
         })}
       </ul>
 
-      <div className="flex items-center gap-4 sm:gap-6" aria-hidden>
+      <div className="flex items-center gap-2 sm:gap-6" aria-hidden>
         <Box
           label="Agent"
           on={active === "Agent"}
-          className="flex w-24 shrink-0 flex-col items-center justify-center gap-2 py-6 sm:w-28"
+          className="flex w-16 shrink-0 flex-col items-center justify-center gap-2 py-6 sm:w-28"
         >
           <Bot className="size-5" />
         </Box>
@@ -90,12 +90,12 @@ export function Roles() {
         <Box
           label="Manager"
           on={active === "Manager"}
-          className="flex-1 p-4 pt-10 sm:p-5 sm:pt-11"
+          className="flex-1 p-2 pt-10 sm:p-5 sm:pt-11"
         >
           <Box
             label="Writer"
             on={active === "Writer"}
-            className="p-4 pt-10 sm:p-5 sm:pt-11"
+            className="p-2 pt-10 sm:p-5 sm:pt-11"
           >
             <Box
               label="Reader"

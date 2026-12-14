@@ -90,8 +90,12 @@ function Content({ path, markdownUrl }: { path: string; markdownUrl: string }) {
 
   return (
     <DocsPage toc={toc}>
-      <DocsTitle>{page.title}</DocsTitle>
-      <DocsDescription>{page.description}</DocsDescription>
+      <DocsTitle className="text-3xl tracking-tight sm:text-4xl">
+        {page.title}
+      </DocsTitle>
+      <DocsDescription className="text-pretty">
+        {page.description}
+      </DocsDescription>
       <div className="flex flex-row gap-2 items-center border-b -mt-4 pb-6">
         <MarkdownCopyButton markdownUrl={markdownUrl} />
         <ViewOptionsPopover
@@ -99,7 +103,7 @@ function Content({ path, markdownUrl }: { path: string; markdownUrl: string }) {
           githubUrl={`https://github.com/${gitConfig.user}/${gitConfig.repo}/blob/${gitConfig.branch}/${docsContentDir}/${path}`}
         />
       </div>
-      <DocsBody>
+      <DocsBody className="[&_h2]:tracking-tight">
         <MDX components={useMDXComponents()} />
       </DocsBody>
     </DocsPage>
@@ -112,7 +116,7 @@ function Page() {
   );
 
   return (
-    <DocsLayout {...baseOptions()} tree={pageTree}>
+    <DocsLayout {...baseOptions("docs")} tree={pageTree}>
       <Link to={markdownUrl} hidden />
       <Suspense>
         <Content path={path} markdownUrl={markdownUrl} />

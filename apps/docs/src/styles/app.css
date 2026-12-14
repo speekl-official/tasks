@@ -81,6 +81,67 @@ html > body[data-scroll-locked] {
   -moz-osx-font-smoothing: grayscale;
 }
 
+.landing #nd-nav nav > div:first-child {
+  max-width: 72rem;
+  padding-inline: clamp(1.25rem, 4vw, 2rem);
+}
+
+.landing :focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: 3px;
+}
+
+/* The canvas sits behind the intro and meets the top of the terminal. */
+.task-stream {
+  position: absolute;
+  inset-inline: 0;
+  bottom: -115px;
+  width: 100%;
+  height: 560px;
+  opacity: 0.72;
+  background:
+    radial-gradient(
+      ellipse 32% 48% at 0 35%,
+      hsl(30 100% 53% / 0.16),
+      transparent
+    ),
+    radial-gradient(
+      ellipse 32% 48% at 100% 35%,
+      hsl(30 100% 53% / 0.16),
+      transparent
+    );
+  /* Keep the stream off the description and the install caption. */
+  mask-image:
+    linear-gradient(transparent, black 12%, black 78%, transparent),
+    radial-gradient(ellipse 380px 155px at 50% 30%, transparent 74%, black),
+    radial-gradient(ellipse 195px 42px at 50% 65%, transparent 70%, black);
+  mask-composite: intersect;
+}
+
+.dark .task-stream {
+  opacity: 1;
+}
+
+@media (max-width: 1024px) {
+  .task-stream {
+    height: 410px;
+    bottom: -90px;
+    mask-image:
+      linear-gradient(transparent, black 12%, black 78%, transparent),
+      radial-gradient(ellipse 380px 130px at 50% 0%, transparent 78%, black),
+      radial-gradient(ellipse 198px 61px at 50% 53%, transparent 75%, black);
+  }
+}
+@media (max-width: 700px) {
+  .task-stream {
+    height: 250px;
+    bottom: -88px;
+    mask-image:
+      linear-gradient(transparent, black 15%, black 72%, transparent),
+      radial-gradient(ellipse 158px 89px at 50% 17%, transparent 80%, black);
+  }
+}
+
 /* Faint grid behind the hero, fading out before it reaches the content below. */
 .hero-grid {
   background-image:

@@ -39,14 +39,11 @@ export function Reveal({
   );
 }
 
-/** Eyebrow, title and lede: the head of every section below the hero. */
 export function SectionHeading({
-  eyebrow,
   title,
   children,
   align = "left",
 }: {
-  eyebrow?: string;
   title: ReactNode;
   children?: ReactNode;
   align?: "left" | "center";
@@ -55,16 +52,11 @@ export function SectionHeading({
     <Reveal
       className={cn("max-w-3xl", align === "center" && "mx-auto text-center")}
     >
-      {eyebrow ? (
-        <p className="mb-4 font-mono text-xs font-medium tracking-wide text-fd-primary uppercase">
-          {eyebrow}
-        </p>
-      ) : null}
-      <h2 className="text-4xl/[1.05] font-semibold tracking-[-0.035em] text-balance sm:text-5xl/[1.05]">
+      <h2 className="text-[2rem]/[1.12] font-semibold tracking-[-0.035em] text-balance sm:text-5xl/[1.1]">
         {title}
       </h2>
       {children ? (
-        <div className="mt-5 space-y-4 text-lg/8 text-pretty text-fd-muted-foreground">
+        <div className="mt-4 space-y-4 text-base/7 sm:text-lg/8 text-pretty text-fd-muted-foreground">
           {children}
         </div>
       ) : null}
